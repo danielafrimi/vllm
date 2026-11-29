@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -95,6 +96,7 @@ from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
+from vllm.v1.worker.step_log import ENABLED as _STEP_LOG_ENABLED
 
 logger = init_logger(__name__)
 
@@ -448,6 +450,12 @@ class Scheduler(SchedulerInterface):
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.enable_prefix_caching
         )
+        # VLLM_MAMBA_ALIGN_ADMIT_SKIP: a waiting request whose aligned chunk is
+        # clipped to zero is skipped for this step instead of stopping the
+        # waiting queue.
+        self.mamba_align_admit_skip = (
+            self.need_mamba_block_aligned_split and envs.VLLM_MAMBA_ALIGN_ADMIT_SKIP
+        )
         self.pp_microbatch_cap = PPMicrobatchCap.create(
             self, self.parallel_config.pipeline_parallel_size
         )
@@ -743,9 +751,14 @@ class Scheduler(SchedulerInterface):
 
         iteration_details = None
         if (
-            self.collect_stats
-            and self.observability_config.enable_logging_iteration_details
-        ) or self.vllm_config.profiler_config.profiler is not None:
+            (
+                self.collect_stats
+                and self.observability_config.enable_logging_iteration_details
+            )
+            or self.vllm_config.profiler_config.profiler is not None
+            # The step log and in-run A/B split steps into prefill / decode.
+            or _STEP_LOG_ENABLED
+        ):
             iteration_details = IterationDetails()
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
@@ -1421,6 +1434,13 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
+                            if self.mamba_align_admit_skip:
+                                # Less than a block of budget is left for this
+                                # request's next aligned chunk; a later request
+                                # that finishes its prompt within it can still
+                                # run. This one keeps its place at the head.
+                                skip_request(request_queue)
+                                continue
                             break
                         if (
                             pad_spec_decode

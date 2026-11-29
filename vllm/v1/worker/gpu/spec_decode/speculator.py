@@ -279,6 +279,8 @@ class DraftModelSpeculator(BaseSpeculator):
 
         self.supports_mm_inputs = False
         self.pcp_manager: PCPManager | None = None
+        # fast TP AG: greedy draft tokens by vocab-parallel argmax; None = off.
+        self._fast_draft_argmax: Any = None
         # Whether every draft attention builder can refresh its decode metadata
         # in place, so the refresh can be recorded in the draft CUDA graph.
         self.supports_decode_metadata_update = False
@@ -342,6 +344,12 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.num_speculative_steps,
                 self.device,
             )
+
+        from vllm.distributed.device_communicators.fast_all_gather import (
+            make_draft_argmax,
+        )
+
+        self._fast_draft_argmax = make_draft_argmax(self.model, self)
 
     def free_unused_weights(self, target_model: nn.Module) -> None:
         """Free the draft weights this instance never reads. The model runner
@@ -619,6 +627,11 @@ class DraftModelSpeculator(BaseSpeculator):
         spec_step_idx: int = 0,
         num_steps: int = 1,
     ) -> torch.Tensor:
+        if draft_logits is None and self._fast_draft_argmax is not None:
+            # Same token ids as logits.argmax(dim=-1) below (fast_all_gather.py).
+            sampled = self._fast_draft_argmax(hidden_states)
+            if sampled is not None:
+                return sampled
         if draft_logits is None and self.use_local_argmax_reduction:
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
@@ -801,10 +814,12 @@ class DraftModelSpeculator(BaseSpeculator):
             for group in groups:
                 group.update_draft_decode_metadata(attn_metadata)
 
-    def _map_kernel_block_tables(self) -> None:
-        """Refresh the persistent kernel block tables a FULL graph reads."""
+    def _map_kernel_block_tables(self, rows: int | None = None) -> None:
+        """Refresh the persistent kernel block tables a FULL graph reads; with
+        `rows`, only the rows the graph reads (its padded request count), not
+        all max_num_seqs rows of every table."""
         for groups in self.attn_groups:
             for group in groups:
                 group.map_to_kernel_block_table(
-                    self.block_tables.input_block_tables[group.kv_cache_group_id]
+                    self.block_tables.input_block_tables[group.kv_cache_group_id][:rows]
                 )

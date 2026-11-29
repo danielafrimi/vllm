@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from dataclasses import dataclass, replace
 
 import torch
@@ -95,6 +96,36 @@ class MambaPrefillCheckpointMetadata:
         )
 
 
+# Forward-bench only: VLLM_NM4_GDP_FORCE_SPLIT=<A> gives every non-spec row
+# longer than A a checkpoint at the last multiple of A inside it, exporting
+# nowhere (block column -1, so the state index is NULL and the export kernel
+# stores nothing). A bench without prefix caching then times the
+# checkpoint-split prefill the decided command runs.
+GDP_FORCE_SPLIT = int(os.environ.get("VLLM_NM4_GDP_FORCE_SPLIT", "0") or 0)
+
+
+def forced_prefill_checkpoint(
+    m: CommonAttentionMetadata, request_rows: list[int], every: int
+) -> "MambaPrefillCheckpointMetadata | None":
+    """The VLLM_NM4_GDP_FORCE_SPLIT checkpoint (bench only, see above)."""
+    all_query_lens = m.query_start_loc_cpu.diff().tolist()
+    query_lens = [all_query_lens[row] for row in request_rows]
+    offsets = [every * ((n - 1) // every) if n > every else 0 for n in query_lens]
+    if not any(offsets):
+        return None
+    device = m.query_start_loc.device
+    rows = async_tensor_h2d(request_rows, dtype=torch.int64, device=device)
+    cols = async_tensor_h2d([-1] * len(request_rows), dtype=torch.int64, device=device)
+    return MambaPrefillCheckpointMetadata(
+        async_tensor_h2d(offsets, dtype=torch.int32, device=device),
+        _gather_checkpoint_state_indices(m.block_table_tensor, rows, cols),
+        offsets=offsets,
+        query_lens=query_lens,
+        request_rows=rows,
+        block_cols=cols,
+    )
+
+
 class MambaPrefillCheckpointBuilder:
     """Build backend-neutral prefill checkpoint locations."""
 
@@ -137,6 +168,19 @@ class MambaPrefillCheckpointBuilder:
             cache_hit_alignment_tokens=cache_hit_alignment_tokens,
             num_hash_lookahead_tokens=self.vllm_config.num_hash_lookahead_tokens,
         )
+        prefill_lens = m.prefill_lens_cpu
+        if prefill_lens is not None:
+            # MambaManager reserves a checkpoint block only in the chunk that
+            # reaches the prefill end (max(prompt, num_tokens - 1) there; the
+            # runner's prefill_len is that plus at most one token). Drop the
+            # other rows so a backend that splits its kernel at the checkpoint
+            # (Nemotron4 GDP) keeps the earlier chunks whole. The kept rows
+            # are a superset of the manager's, so no reserved block goes
+            # unwritten.
+            for i, row in enumerate(request_rows):
+                if checkpoint_offsets[i] and seq_lens[row] < int(prefill_lens[row]) - 1:
+                    checkpoint_offsets[i] = 0
+                    checkpoint_cols[i] = -1
         if not any(checkpoint_offsets):
             return None
         checkpoint_offsets_tensor = async_tensor_h2d(
@@ -186,7 +230,10 @@ class MambaPrefillCheckpointExporter:
         recurrent_state: torch.Tensor | None = None,
         recurrent_rows: torch.Tensor | None = None,
         token_indices: torch.Tensor | None = None,
+        pdl: bool = False,
     ) -> None:
+        # pdl: launched as a programmatic dependent launch (the kernel waits on
+        # griddepcontrol before any access; Nemotron4 GDP prefill PDL).
         state_len = (
             self.state_len if self.state_len is not None else conv_state.shape[-1]
         )
@@ -239,6 +286,7 @@ class MambaPrefillCheckpointExporter:
             recurrent_rows is not None,
             token_indices is not None,
             block_size,
+            **({"LAUNCH_PDL": True, "launch_pdl": True} if pdl else {}),
         )
 
 
@@ -269,7 +317,11 @@ def store_cache_checkpoints_kernel(
     HAS_RECURRENT_ROWS: tl.constexpr,
     HAS_TOKEN_MAP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    LAUNCH_PDL: tl.constexpr = False,
 ):
+    if LAUNCH_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     seq_idx = tl.program_id(0)
     cols = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     state_idx = tl.load(checkpoint_state_indices_ptr + seq_idx).to(tl.int64)

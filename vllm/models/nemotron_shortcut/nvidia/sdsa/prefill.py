@@ -33,6 +33,8 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.models.nemotron_shortcut.nvidia.mixed_fast import AGV_FAST, inplace_gatherv
+from vllm.models.nemotron_shortcut.nvidia.sdsa import dcp_push as _push
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -936,11 +938,25 @@ class SdsaPrefillPlan:
                 slice(sum(sizes[:rank]), sum(sizes[: rank + 1]))
                 for sizes in (self.rank_unions, self.rank_queries)
             )
-            mine = [self.unions[unions, :width].contiguous(), valid_counts[unions]]
-            gathered = tp.all_gatherv(mine, sizes=self.rank_unions)
-            self.unions[: len(gathered[1]), :width] = gathered[0]
-            valid_counts[: len(gathered[1])] = gathered[1]
-            if self.core == "union":
+            # VLLM_NM4_DCP_AGV: the same rows in one symmetric-memory push
+            pushed = _push.ROWS and _push.gatherv_rows(
+                tp,
+                [(self.unions[:, :width], self.rank_unions), (valid_counts, self.rank_unions)]
+                + ([(mask[:, :words], self.rank_queries)] if self.core == "union" else []),
+            )
+            if not pushed and not (
+                AGV_FAST
+                and inplace_gatherv(
+                    tp, (self.unions[:, :width], valid_counts), self.rank_unions
+                )
+            ):
+                mine = [self.unions[unions, :width].contiguous(), valid_counts[unions]]
+                gathered = tp.all_gatherv(mine, sizes=self.rank_unions)
+                self.unions[: len(gathered[1]), :width] = gathered[0]
+                valid_counts[: len(gathered[1])] = gathered[1]
+            if not pushed and self.core == "union" and not (
+                AGV_FAST and inplace_gatherv(tp, (mask[:, :words],), self.rank_queries)
+            ):
                 mine = mask[queries, :words].contiguous()
                 gathered = tp.all_gatherv(mine, sizes=self.rank_queries)
                 mask[: len(gathered), :words] = gathered

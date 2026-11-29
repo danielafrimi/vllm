@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from dataclasses import dataclass, replace
 from typing import ClassVar
 
@@ -8,10 +9,28 @@ import numpy as np
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
+from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
+    FMHA_FAST,
+    SparseDecodeLauncher,
+)
+from vllm.models.nemotron_shortcut.nvidia.sdsa import dcp_graphs
+from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
+    DcpPrefillGather,
+    build_prefill_gather,
+    core_page_regions,
+    dcp_local_lengths,
+    gather_prefill_pages,
+    get_sdsa_dcp_comm,
+    prefill_gather_buffers,
+    prefill_gather_capacity,
+    prefill_gather_rounds,
+)
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import (
     has_nvfp4_kv_conversion,
 )
@@ -54,7 +73,42 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
 
+
+def _snv_compact(fn, kv, scales, *args, **kw):
+    """compact_nvfp4_kv_cache(kv, scales, *args, **kw), replayed per layout."""
+    from vllm.models.nemotron_shortcut.nvidia.mixed_fast import TRITON_V2
+
+    if not TRITON_V2 or scales is None:
+        return fn(kv, scales, *args, **kw)
+    from vllm.models.nemotron_shortcut.nvidia import launch_replay as replay
+
+    names = (
+        "out",
+        "block_tables",
+        "seq_lens",
+        "scratch",
+        "bitmap",
+        "group_dense",
+        "lengths",
+    )
+    tensors = tuple(kv) + tuple(scales) + tuple(args) + tuple(kw.get(n) for n in names)
+    if not all(t is None or isinstance(t, torch.Tensor) for t in tensors):
+        return fn(kv, scales, *args, **kw)
+    scalars = tuple(
+        sorted(
+            (n, v)
+            for n, v in kw.items()
+            if not isinstance(v, torch.Tensor) and v is not None
+        )
+    )
+    key = ("compact", len(args), scalars) + tuple(replay.layout(t) for t in tensors)
+    return replay.run(key, tensors, lambda: fn(kv, scales, *args, **kw))
+
+
 SDSA_CORE_HEAD_SIZE = 256
+# DCP's prefill gather (sdsa/dcp.py): its buffers hold pages of the NVFP4
+# core cache, the largest SDSA page (the indexer's pages reuse them).
+DCP_GATHER_PAGE_BYTES = 2 * PAGE * nvfp4_kv_cache_full_dim(SDSA_CORE_HEAD_SIZE)
 
 
 class SdsaIndexerBackend(AttentionBackend):
@@ -102,6 +156,12 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # The SDSA builders refresh draft decode metadata in place
+        # (update_draft_decode_metadata), so MTP records all draft decode steps
+        # in one CUDA graph. Nothing here changes between draft decode steps
+        # (the token count is the batch shape's; the speculator maps the block
+        # table into the persistent kernel table before it replays the graph).
+        self.supports_draft_decode_metadata_update = True
 
     def build(
         self,
@@ -113,6 +173,10 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             block_table=common_attn_metadata.block_table_tensor,
         )
+
+    def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
+        """Draft decode steps share this metadata unchanged (in-place prep)."""
+        assert self.supports_draft_decode_metadata_update
 
 
 @dataclass
@@ -135,6 +199,20 @@ class SdsaIndexerMetadata(SdsaPagesMetadata):
     fused_ends: torch.Tensor
     sample_offsets: torch.Tensor
     prefill: SdsaPrefillPlan | None
+    # in-place prep: the decode requests' lengths `dense_lens` was copied from
+    # (a view of the batch's seq_lens) when the decodes are of equal length,
+    # so update_draft_decode_metadata can refresh it in place.
+    decode_lengths: torch.Tensor | None = None
+    # DCP (sdsa/dcp.py), else None. Every token is a decode row: `dense_lens`
+    # holds each group's local key count, `dcp_row_lens` each row's (its
+    # Top-K's), `dcp_group_requests` each group's row of `block_table`.
+    dcp_row_lens: torch.Tensor | None = None
+    dcp_group_requests: torch.Tensor | None = None
+    # DCP with prefill requests: per gather round, its prefill plan (its
+    # tokens and tile rows numbered from 0; `prefill` is the first round's),
+    # its gather of their context into TP's paging, and its first token among
+    # the step's prefill tokens; else None.
+    dcp_rounds: list[tuple[SdsaPrefillPlan, DcpPrefillGather, int]] | None = None
 
 
 class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
@@ -143,7 +221,12 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
 
     def __init__(self, *args, block_table_width: int, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        # Under DCP vLLM drops the threshold to 1 unless the builder takes
+        # varlen decodes; DCP's decode rows do (uniform or one-row groups), and
+        # a threshold of 1 would make every verify request a prefill.
+        self._init_reorder_batch_threshold(
+            1, supports_spec_as_decode=True, supports_dcp_with_varlen=True
+        )
         assert self.reorder_batch_threshold is not None
         config, device = self.vllm_config, self.device
         # Decode requests, or their tokens when flattened.
@@ -159,6 +242,37 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # this builder's layers, hold it.
         context = config.compilation_config.static_forward_context
         self.sdsa_config = context[self.layer_names[0]].sdsa_config
+        # In place only with the dense decode selector, whose metadata is a copy
+        # of the lengths; the fused one redraws its sample offsets from OS
+        # entropy on the host every build.
+        self.supports_draft_decode_metadata_update = (
+            self.sdsa_config.fused("decode") is False
+        )
+        self.dcp_world, self.dcp_rank = get_dcp_world_size_and_rank(
+            config.parallel_config.decode_context_parallel_size > 1
+            and self.kv_cache_spec.dcp_sharded
+        )
+        if self.dcp_world > 1:
+            if self.sdsa_config.fused("decode") is not False:
+                raise NotImplementedError("SDSA under DCP takes the dense selector")
+            # Every token is a decode row; groups and rows index alike.
+            dcp_rows = max(rows, config.scheduler_config.max_num_batched_tokens)
+            self.dcp_slots = torch.arange(dcp_rows, dtype=torch.int64, device=device)
+            (
+                self.dcp_row_lens,
+                self.dcp_group_lens,
+                self.dcp_group_requests,
+                self.dcp_token_requests,
+            ) = torch.zeros(4, dcp_rows, dtype=torch.int32, device=device)
+        # Steps with a prefill request the gather cannot hold (one-row path),
+        # and steps gathered in more than one round.
+        self.dcp_gather_fallbacks = self.dcp_gather_multi_rounds = 0
+        # Local pages a step's prefill gather may take (0: no gather).
+        self.dcp_gather_capacity = (
+            prefill_gather_capacity(DCP_GATHER_PAGE_BYTES, self.dcp_world)
+            if self.dcp_world > 1
+            else 0
+        )
         # The JIT warm-up builds the union core's kernels at startup. The
         # config can pick the union core if it picks it for a small step.
         small_step_core = self.sdsa_config.prefill(
@@ -186,6 +300,8 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         fast_build: bool = False,
     ) -> SdsaIndexerMetadata:
         common = common_attn_metadata
+        if self.dcp_world > 1:
+            return self._build_dcp(common)
         # vLLM's indexer builder (DeepseekV32IndexerMetadataBuilder) uses this
         # split too. It puts the decode requests first in the batch.
         assert self.reorder_batch_threshold is not None
@@ -195,6 +311,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         query_lens = torch.diff(common.query_start_loc_cpu)
         rows = int(query_lens[:num_decodes].max()) if num_decodes else 1
         lengths = common.seq_lens[:num_decodes]
+        decode_lengths: torch.Tensor | None = lengths
         table = common.block_table_tensor[:num_decodes]
         if ((query_lens[:num_decodes] != rows) & (query_lens[:num_decodes] > 0)).any():
             # Decodes of unequal lengths: each token a one-row decode of its own
@@ -206,6 +323,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             token = torch.arange(num_tokens, device=self.device)
             lengths = lengths[request] - starts[request + 1] + token + 1
             table, num_decodes, rows = table[request], num_tokens, 1
+            decode_lengths = None
         rule = self.sdsa_config.fused("decode")
         fused = _fused(rule, lengths)
         dense_lens = fused_lens = None
@@ -256,7 +374,190 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             fused_ends=self.fused_ends.view(-1),
             sample_offsets=self.sample_offsets,
             prefill=prefill,
+            decode_lengths=decode_lengths,
         )
+
+    def _dcp_row_lengths(self, lengths: torch.Tensor, rows: int) -> torch.Tensor:
+        """Rows of `rows`-token requests of `lengths` keys: each row's local
+        key count. Row t of a request sees its first lengths - rows + t + 1."""
+        offsets = torch.arange(rows - 1, -1, -1, device=lengths.device)
+        positions = (lengths[:, None] - offsets.to(lengths.dtype)).flatten()
+        return dcp_local_lengths(positions, self.dcp_rank, self.dcp_world)
+
+    def _build_dcp(self, common: CommonAttentionMetadata) -> SdsaIndexerMetadata:
+        """DCP (sdsa/dcp.py). Decode requests come first, as decode rows: a run
+        of requests of one token count of at most MAX_ROWS (a decode step)
+        groups each request's rows, others (unequal decodes) have one-row
+        groups, each token a decode of its own length; their lengths count
+        this rank's keys. Prefill requests take TP's prefill plan over their
+        context gathered into TP's paging (dcp.py, "gather"), in rounds of
+        requests the gather buffer holds (one plan each, run in turn); only a
+        request the buffer cannot hold alone sends the step to the one-row
+        path (every token a one-row group)."""
+        from flashinfer.sdsa.shapes import MAX_ROWS
+
+        num_reqs, num_tokens = common.num_reqs, common.num_actual_tokens
+        query_start = common.query_start_loc_cpu[: num_reqs + 1]
+        query_lens = torch.diff(query_start)
+        assert self.reorder_batch_threshold is not None
+        num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
+            common, decode_threshold=self.reorder_batch_threshold
+        )
+        rounds = None
+        if num_prefills and self.dcp_gather_capacity > 0:
+            seq_lens_cpu = common.seq_lens_cpu_upper_bound
+            assert seq_lens_cpu is not None
+            context_lens = seq_lens_cpu[num_decodes:num_reqs].tolist()
+            rounds = prefill_gather_rounds(
+                context_lens, self.dcp_world, self.dcp_gather_capacity
+            )
+            if rounds is None:
+                self.dcp_gather_fallbacks += 1
+                count = self.dcp_gather_fallbacks
+                if count & (count - 1) == 0:  # 1, 2, 4, ...
+                    logger.warning(
+                        "SDSA DCP%d: a prefill request of %d positions does not fit "
+                        "the gather buffer alone (%d local pages): one-row path "
+                        "(%d such steps so far)",
+                        self.dcp_world,
+                        max(context_lens),
+                        self.dcp_gather_capacity,
+                        count,
+                    )
+            elif len(rounds) > 1:
+                self.dcp_gather_multi_rounds += 1
+                count = self.dcp_gather_multi_rounds
+                if count & (count - 1) == 0:
+                    logger.info(
+                        "SDSA DCP%d: %d prefill requests gathered in %d rounds (%d "
+                        "such steps so far)",
+                        self.dcp_world,
+                        num_prefills,
+                        len(rounds),
+                        count,
+                    )
+        if rounds is None:  # every request as decode rows
+            num_decodes, num_decode_tokens = num_reqs, num_tokens
+        decode_lens = query_lens[:num_decodes]
+        rows = int(decode_lens.max()) if num_decodes else 1
+        seq_lens = common.seq_lens[:num_decodes]
+        decode_lengths = None
+        # A full CUDA graph's padding requests have no tokens; as TP's builder
+        # does, they stay groups of the batch's rows (lengths 0, no keys), so
+        # a padded batch keeps the groups its graph was captured with.
+        uniform = bool(((decode_lens == rows) | (decode_lens == 0)).all())
+        if num_decodes and rows <= MAX_ROWS and uniform:
+            groups, count = num_decodes, num_decodes * rows
+            row_lens = self._dcp_row_lengths(seq_lens, rows)
+            group_requests = torch.arange(groups, device=self.device)
+            token_requests = torch.arange(count, device=self.device) // rows
+            if rounds is None:
+                decode_lengths = seq_lens
+        else:
+            groups = count = num_decode_tokens
+            starts = common.query_start_loc[: num_decodes + 1]
+            requests_ = torch.arange(num_decodes, device=self.device)
+            requests_ = requests_.repeat_interleave(starts.diff(), output_size=count)
+            token = torch.arange(count, device=self.device)
+            lengths = seq_lens[requests_] - starts[requests_ + 1] + token + 1
+            row_lens = dcp_local_lengths(lengths, self.dcp_rank, self.dcp_world)
+            group_requests = token_requests = requests_
+            rows = 1
+        self.dcp_row_lens[:count].copy_(row_lens)
+        self.dcp_group_lens[:groups].copy_(row_lens.view(groups, rows)[:, -1])
+        self.dcp_group_requests[:groups].copy_(group_requests)
+        self.dcp_token_requests[:count].copy_(token_requests)
+        prefill, dcp_rounds = None, None
+        query_slots = self.dcp_slots[:count]
+        if rounds is not None:
+            self.sample_offsets.copy_(
+                _sample_offsets(len(self.sample_offsets), self.device)
+            )
+            # Each round's plan numbers its tokens and tile rows from 0; the
+            # step's query rows are the decode rows, then each round's tiles.
+            dcp_rounds, slots, row = [], [query_slots], count
+            for first, last in rounds:
+                requests = slice(num_decodes + first, num_decodes + last)
+                lens = context_lens[first:last]
+                gather = build_prefill_gather(
+                    lens,
+                    common.block_table_tensor[requests],
+                    self.dcp_world,
+                    self.dcp_gather_capacity,
+                    self.device,
+                )
+                assert gather is not None
+                plan = SdsaPrefillPlan(
+                    first_row=0,
+                    query_lens=tuple(query_lens[requests].tolist()),
+                    context_lens=tuple(lens),
+                    seq_lens=common.seq_lens[requests],
+                    block_table=gather.table,
+                    sample_offsets=self.sample_offsets,
+                    heads=self.heads,
+                    config=self.sdsa_config,
+                    kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+                )
+                token_start = int(query_start[requests.start]) - num_decode_tokens
+                dcp_rounds.append((plan, gather, token_start))
+                slots.append(plan.query_slots + row)
+                row += len(plan.query_rows)
+            prefill = dcp_rounds[0][0]
+            query_slots = torch.cat(slots)
+            logger.info_once(
+                "SDSA DCP%d: prefill requests take TP's prefill path over their "
+                "context gathered from the shards (up to %d local pages per "
+                "round)",
+                self.dcp_world,
+                self.dcp_gather_capacity,
+            )
+        return SdsaIndexerMetadata(
+            num_actual_tokens=common.num_actual_tokens,
+            block_table=common.block_table_tensor[:num_reqs],
+            num_decodes=groups,
+            decode_rows=rows,
+            query_slots=query_slots,
+            token_requests=self.dcp_token_requests[:count],
+            dense_lens=self.dcp_group_lens[:groups],
+            fused_lens=None,
+            fused_ends=self.fused_ends.view(-1),
+            sample_offsets=self.sample_offsets,
+            prefill=prefill,
+            decode_lengths=decode_lengths,
+            dcp_row_lens=self.dcp_row_lens[:count],
+            dcp_group_requests=self.dcp_group_requests[:groups],
+            dcp_rounds=dcp_rounds,
+        )
+
+    def update_draft_decode_metadata(self, metadata: SdsaIndexerMetadata) -> None:  # type: ignore[override]
+        """Redo build()'s device writes for the batch's current lengths, with
+        capture-safe ops only (in-place prep; dense decode selector). A draft
+        decode step's lengths are a view of the drafter's seq_lens, which each
+        step advances on the device, so the step's CUDA graph records this.
+
+        Bit-identical to build(): with no request routed to the fused selector
+        (rule False), build()'s ``lengths.masked_fill(fused, 0)`` is
+        ``lengths``; ``token_requests`` gets the same arange // rows.
+        """
+        assert self.supports_draft_decode_metadata_update
+        lengths = metadata.decode_lengths
+        if lengths is None or metadata.prefill is not None:
+            raise RuntimeError(
+                "SDSA in-place draft decode metadata needs a decode-only batch "
+                "of equal-length requests"
+            )
+        if metadata.dcp_row_lens is not None:
+            assert metadata.dense_lens is not None
+            rows = metadata.decode_rows
+            metadata.dcp_row_lens.copy_(self._dcp_row_lengths(lengths, rows))
+            metadata.dense_lens.copy_(metadata.dcp_row_lens.view(-1, rows)[:, -1])
+            return
+        if metadata.dense_lens is not None:
+            metadata.dense_lens.copy_(lengths)
+        tokens = metadata.token_requests
+        torch.arange(len(tokens), out=tokens)
+        if metadata.decode_rows != 1:
+            tokens.floor_divide_(metadata.decode_rows)
 
 
 class SdsaAttentionBackend(AttentionBackend):
@@ -347,7 +648,27 @@ _NVFP4_MAX_GROUPS = 256
 # (prefill), the launches of the earlier per-row conversion. trtllm-gen picks
 # its kernel (split-KV or not, hence the summation order) by the launch's rows,
 # so these keep the outputs bit-identical to it.
+# VLLM_SDSA_DECODE_FMHA_NATURAL=1 instead runs each decode conversion launch's
+# rows (top-k 2,048 and 5 drafts: <= 85 requests x 6 verify rows, or <= 512
+# one-row draft requests) as one launch in trtllm-gen's own config for that
+# many rows: one CTA per row once the rows fill the SMs (77+ rows on 152 SMs;
+# no KV split, no partial results in the workspace), below that the KV split
+# trtllm-gen picks for them, as for the last < 32 rows of every launch here.
 _NVFP4_DECODE_FMHA_ROWS = 32
+# A DCP row keeps about K / W keys, so the config of _NVFP4_DECODE_FMHA_ROWS
+# rows (the KV split into ~K / 512 CTAs per row) would leave most CTAs without
+# keys: DCP's FMHA launches (with LSE) take trtllm-gen's own config for their
+# rows (one CTA per row from ~150 rows: no split, no softmax-statistics
+# workspace) unless _DCP_FMHA_CONFIG_ROWS is set (experiments). One launch per
+# conversion launch (up to this many rows; 510- and 1,200-row launches ran in
+# the 128 MB workspace, [internal]): 256-row launches cost +14-16 us/run.
+_DCP_FMHA_LAUNCH_ROWS = int(os.environ.get("VLLM_SDSA_DCP_FMHA_ROWS", "1024"))
+_DCP_FMHA_CONFIG_ROWS = int(os.environ.get("VLLM_SDSA_DCP_FMHA_CONFIG", "0"))
+# Opt-in (needs the pull combine): the FMHA runs with BMM2 scale 1 (exact) and
+# the combine applies the real one (6 x v_scale) to the FP32 merge before its
+# one rounding, in case the natural config rounds its output before scaling
+# ([internal] tells).
+_DCP_FMHA_UNIT_BMM2 = os.environ.get("VLLM_SDSA_DCP_FMHA_UNIT_BMM2", "0") == "1"
 _NVFP4_PREFILL_FMHA_ROWS = 256
 # Conversion launch tuning (tokens per program, warps); no numerical effect.
 _NVFP4_CONVERT_TOKENS = 16
@@ -458,6 +779,9 @@ class SdsaAttentionImpl(AttentionImpl):
     """
 
     supports_quant_query_input = True
+    # Only DCP asks for it (sdsa/dcp.py): trtllm-gen's LSE, base 2.
+    can_return_lse_for_decode = True
+    lse_base_on_e = False
 
     def __init__(
         self,
@@ -534,6 +858,35 @@ class SdsaAttentionImpl(AttentionImpl):
         # takes a bit per possible key.
         self.max_keys = vllm_config.model_config.max_model_len + drafts + 1
         self.decode_rows = 1 + drafts
+        if self.dcp_world_size > 1:
+            if not self.nvfp4_kv:
+                raise NotImplementedError("SDSA under DCP serves NVFP4 K/V")
+            from vllm.v1.attention.ops.dcp import get_dcp_workspace_max_num_tokens
+
+            # Each rank attends with every head over its keys (sdsa/dcp.py).
+            self.dcp_heads = num_heads * self.dcp_world_size
+            self.dcp_requests_per_token = next(
+                n
+                for n in range(1, self.dcp_heads + 1)
+                if self.dcp_heads % n == 0
+                and self.dcp_heads // n <= _CORE_HEADS_PER_REQUEST
+            )
+            self.dcp_max_tokens = get_dcp_workspace_max_num_tokens(vllm_config)
+        # Rows per FMHA launch over a decode conversion launch's FP8 rows; 0 =
+        # all of them in one launch, in trtllm-gen's own config for its rows.
+        self.decode_fmha_rows = (
+            0 if envs.VLLM_SDSA_DECODE_FMHA_NATURAL else _NVFP4_DECODE_FMHA_ROWS
+        )
+        # VLLM_SDSA_NVFP4_NATIVE: decode rows attend straight from the NVFP4
+        # cache (sdsa/nvfp4_native.py) instead of the conversion + trtllm-gen
+        # path below; VLLM_SDSA_NVFP4_NATIVE_CHECK (debug) compares the two on
+        # eager decode launches. Read once per layer (host side).
+        self.nvfp4_native = bool(envs.VLLM_SDSA_NVFP4_NATIVE) and self.nvfp4_kv
+        self.nvfp4_native_check = (
+            int(envs.VLLM_SDSA_NVFP4_NATIVE_CHECK) if self.nvfp4_kv else 0
+        )
+        self.nvfp4_native_calls = 0
+        self.nvfp4_native_stats: dict[str, float] = {}
 
     def do_kv_cache_update(
         self,
@@ -651,6 +1004,49 @@ class SdsaAttentionImpl(AttentionImpl):
         block_tables, counts = scratch[:2]
         if self.nvfp4_kv:
             converted, compact_scratch = scratch[2:]
+        if self.dcp_world_size > 1:
+            # All heads' partial outputs and LSEs, and the core's counters at
+            # the heads of a DCP request. The collectives' symmetric buffers
+            # are allocated (on every rank at once) in the profiling run.
+            heads = self.dcp_heads
+            from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
+
+            dcp_counters = manager.get_persistent(
+                ("sdsa_core_counters", heads // self.dcp_requests_per_token),
+                (
+                    get_trtllm_gen_multi_ctas_kv_counter_bytes(
+                        _CORE_MAX_ROWS,
+                        heads // self.dcp_requests_per_token,
+                        num_compute_units(query.device.index),
+                    ),
+                ),
+                torch.uint8,
+                zero_init=True,
+            )
+            dcp_out = manager.get_persistent(
+                ("sdsa_dcp_partial", max_tokens, heads),
+                (max_tokens, heads, self.head_size),
+                torch.bfloat16,
+            )
+            dcp_lse = manager.get_persistent(
+                ("sdsa_dcp_lse", max_tokens, heads), (max_tokens, heads), torch.float32
+            )
+            dcp_comm = get_sdsa_dcp_comm(
+                self.dcp_max_tokens, self.num_heads, self.head_size, query.device
+            )
+            # One-row groups (draft steps, prefill tokens): row i of a launch
+            # is group i, at region i * top_k.
+            row_groups = min(_NVFP4_MAX_GROUPS, fast_rows // top_k)
+            row_offsets = manager.get_persistent_resource(
+                ("sdsa_dcp_row_offsets", row_groups, top_k),
+                lambda: (
+                    torch.arange(row_groups, dtype=torch.int64, device=device) * top_k
+                ),
+            )
+            # The prefill gather's buffer (dcp.py), shared with the indexer's.
+            gather_buffer = prefill_gather_buffers(
+                DCP_GATHER_PAGE_BYTES, self.dcp_world_size, device
+            )
         if attn_metadata is None:
             return output.zero_()
         num_tokens = attn_metadata.num_actual_tokens
@@ -689,6 +1085,51 @@ class SdsaAttentionImpl(AttentionImpl):
             # NVFP4's range is 6 * 448: the conversion divides by 6 to fit E4M3.
             bmm1_scale *= 6.0
             bmm2_scale *= 6.0
+        decode_done = False
+        if self.dcp_world_size > 1:
+            assert block_scales is not None
+            dcp_kw = dict(
+                query=query,
+                output=output,
+                indexer=indexer,
+                comm=dcp_comm,
+                partial=dcp_out,
+                partial_lse=dcp_lse,
+                counters=dcp_counters,
+                kv=(key_cache, value_cache),
+                block_scales=block_scales,
+                scales=(bmm1_scale, bmm2_scale),
+                workspace=workspace,
+                converted=converted,
+                compact=(compact_scratch, bitmap, group_ids, decode_offsets),
+                row_offsets=row_offsets,
+                decode_groups=decode_groups,
+                decode_region=decode_region,
+                block_tables=block_tables,
+                counts=counts,
+                zero_row=fast_rows,
+            )
+            if prefill is not None and dcp_graphs.enabled():
+                # A mixed step: the decode rows as a graph (sdsa/dcp_graphs.py).
+                dcp_graphs.attend_decode_rows(self, layer.layer_name, dcp_kw)
+            else:
+                self._forward_dcp(**dcp_kw)
+            if prefill is None:
+                return output[:num_tokens]
+            # Prefill tokens: TP's prefill path below (this rank's heads, no
+            # combine), per gather round over its requests' context gathered
+            # into TP's paging, exact as TP; their unions' sizes follow the
+            # decode rows' kept counts.
+            assert indexer.dcp_rounds and gather_buffer is not None
+            page_bytes = kv_cache[0].numel()
+            if kv_cache.stride(1) * kv_cache.shape[1] != page_bytes or not kv_cache[
+                0
+            ].is_contiguous():
+                raise RuntimeError("SDSA DCP prefill needs contiguous KV pages")
+            dcp_pages = torch.as_strided(
+                kv_cache, (kv_cache.shape[0], page_bytes), (kv_cache.stride(0), 1)
+            )
+            decode_done = True
 
         def flash(q, out, page_table, lengths, **kwargs) -> None:
             # A 0-dim scale expands to stride 0 everywhere; for one row PyTorch
@@ -744,24 +1185,168 @@ class SdsaAttentionImpl(AttentionImpl):
             keys, values = converted.chunk(2, dim=-1)
             q = query[tokens].reshape(len(lengths), -1, self.head_size)
             out = output[tokens].view_as(q)
-            step = launch_rows or len(lengths)
-            for first in range(0, len(lengths), step):
-                part = slice(first, first + step)
-                trtllm_batch_decode_with_kv_cache(
-                    q[part],
-                    (keys, values),
-                    workspace,
-                    tables[part],
-                    lengths[part],
-                    top_k,
-                    bmm1_scale=bmm1_scale,
-                    bmm2_scale=bmm2_scale,
-                    out=out[part],
-                    backend="trtllm-gen",
-                    uses_shared_paged_kv_idx=False,
-                    multi_ctas_kv_counter_buffer=counters,
-                    sparse_top_k=top_k,
+            step = launch_rows or len(lengths) or 1
+            if FMHA_FAST:
+                # mixed fast: the same launches, without the wrapper's
+                # per-launch argument checks and assembly.
+                launch = SparseDecodeLauncher(
+                    keys, values, workspace, counters, top_k, bmm1_scale, bmm2_scale
                 )
+                # The same row ranges as the loop below, as split views
+                # (tables and lengths have len(lengths) rows, like q and out).
+                launch.launch_all(q, out, tables, lengths, step)
+                return
+            from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
+                fmha_config_setter,
+                one_launch_split,
+            )
+
+            # one-launch FMHA: whole blocks as one launch configured as one
+            # block (same kernel, KV split and reduction per row), then the rest.
+            full = one_launch_split(len(lengths), step)
+            ranges = ([(0, full, step)] if full else []) + [
+                (first, min(first + step, len(lengths)), 0)
+                for first in range(full, len(lengths), step)
+            ]
+            for first, stop, config in ranges:
+                part = slice(first, stop)
+                if config:
+                    fmha_config_setter()(config)  # type: ignore[misc]
+                try:
+                    trtllm_batch_decode_with_kv_cache(
+                        q[part],
+                        (keys, values),
+                        workspace,
+                        tables[part],
+                        lengths[part],
+                        top_k,
+                        bmm1_scale=bmm1_scale,
+                        bmm2_scale=bmm2_scale,
+                        out=out[part],
+                        backend="trtllm-gen",
+                        uses_shared_paged_kv_idx=False,
+                        multi_ctas_kv_counter_buffer=counters,
+                        sparse_top_k=top_k,
+                    )
+                finally:
+                    if config:
+                        fmha_config_setter()(0)  # type: ignore[misc]
+
+        def decode_attention(tokens, tables, lengths) -> None:
+            """converted_attention over a decode conversion launch's rows, in
+            launches of self.decode_fmha_rows rows; 0 (the natural config) is
+            one launch, which falls back to _NVFP4_DECODE_FMHA_ROWS-row blocks
+            for good if FlashInfer refuses it (raised before any launch)."""
+            if self.decode_fmha_rows:
+                converted_attention(tokens, tables, lengths, self.decode_fmha_rows)
+                return
+            try:
+                converted_attention(tokens, tables, lengths, 0)
+            except (RuntimeError, ValueError) as e:
+                logger.warning(
+                    "SDSA decode FMHA in trtllm-gen's own config failed on %d "
+                    "rows (%s): this layer takes %d-row blocks from now on",
+                    len(lengths),
+                    e,
+                    _NVFP4_DECODE_FMHA_ROWS,
+                )
+                self.decode_fmha_rows = _NVFP4_DECODE_FMHA_ROWS
+                converted_attention(tokens, tables, lengths, self.decode_fmha_rows)
+
+        def native_decode(out_rows: torch.Tensor) -> None:
+            """All decode rows attend straight from the NVFP4 cache, written to
+            out_rows ([decode_tokens, heads, head_size] BF16); the conversion
+            scratch (index lists, FP8 rows) is reused for the kernel's slots and
+            split partials."""
+            from vllm.models.nemotron_shortcut.nvidia.sdsa import nvfp4_native as nv
+
+            rows = decode_tokens
+            block_n, warps, stages, splits = nv.launch_config(
+                self.num_heads, rows, num_compute_units(query.device.index)
+            )
+            slots, part = nv.scratch_views(
+                block_tables, converted, rows, top_k, self.num_heads, splits
+            )
+            q = query[:rows].reshape(rows, self.num_heads, self.head_size)
+            nv.nvfp4_native_decode(
+                q if q.is_contiguous() else q.contiguous(),
+                (key_cache, value_cache),
+                block_scales,
+                self.topk_indices_buffer[:rows],
+                indexer.token_requests[:rows],
+                indexer.block_table,
+                bmm1_scale,
+                bmm2_scale,
+                out_rows,
+                top_k=top_k,
+                slots=slots,
+                part=part,
+                splits=splits,
+                block_n=block_n,
+                num_warps=warps,
+                num_stages=stages,
+            )
+
+        def native_check() -> None:
+            """VLLM_SDSA_NVFP4_NATIVE_CHECK: the native kernel next to the
+            conversion path's output on this eager launch; running statistics
+            (bitwise-equal fraction, max / mean |diff|, decode union sizes)."""
+            rows = decode_tokens
+            ref = output[:rows].view(rows, self.num_heads, self.head_size)
+            got = torch.empty_like(ref)
+            native_decode(got)
+            st = self.nvfp4_native_stats
+            d = (got.float() - ref.float()).abs()
+            st["checks"] = st.get("checks", 0) + 1
+            st["values"] = st.get("values", 0) + ref.numel()
+            st["bitwise"] = st.get("bitwise", 0) + int(
+                (got.view(torch.int16) == ref.view(torch.int16)).sum()
+            )
+            st["sum_abs"] = st.get("sum_abs", 0.0) + float(d.sum())
+            st["max_abs"] = max(st.get("max_abs", 0.0), float(d.max()))
+            st["sum_ref_abs"] = st.get("sum_ref_abs", 0.0) + float(ref.float().abs().sum())
+            n = indexer.decode_rows
+            if n > 1:
+                pos = self.topk_indices_buffer[: min(rows, 8 * n)].view(-1, n, top_k)
+                for r in range(pos.shape[0]):
+                    keys = pos[r][pos[r] >= 0]
+                    st["union_keys"] = st.get("union_keys", 0) + int(torch.unique(keys).numel())
+                    st["sel_keys"] = st.get("sel_keys", 0) + int(keys.numel())
+                    st["union_reqs"] = st.get("union_reqs", 0) + 1
+            if st["checks"] % 20 == 1:
+                logger.info(
+                    "SDSA NVFP4 native check (%d launches, %d values): bitwise %.4f, "
+                    "mean |diff| %.3g (mean |out| %.3g), max |diff| %.3g; decode "
+                    "union / selected keys %.3f over %d requests",
+                    st["checks"],
+                    st["values"],
+                    st["bitwise"] / st["values"],
+                    st["sum_abs"] / st["values"],
+                    st["sum_ref_abs"] / st["values"],
+                    st["max_abs"],
+                    st.get("union_keys", 0) / max(1, st.get("sel_keys", 0)),
+                    st.get("union_reqs", 0),
+                )
+
+        native_rows_done = False
+        if self.nvfp4_native and decode_tokens and not decode_done:
+            try:
+                native_decode(
+                    output[:decode_tokens].view(
+                        decode_tokens, self.num_heads, self.head_size
+                    )
+                )
+                native_rows_done = True
+            except Exception as e:  # host-side refusal (compile, shapes)
+                if torch.cuda.is_current_stream_capturing():
+                    raise
+                logger.warning(
+                    "SDSA NVFP4 native decode failed on %d rows (%s): this layer "
+                    "takes the conversion path from now on",
+                    decode_tokens,
+                    e,
+                )
+                self.nvfp4_native = False
 
         # Each decode token is `split` core requests. The token core splits a
         # token's heads to fit its Q64 tile, only while the split grid has at
@@ -772,7 +1357,9 @@ class SdsaAttentionImpl(AttentionImpl):
         ):
             split = 1
         tokens_per_launch = min(max_tokens, _CORE_MAX_ROWS) // split
-        if self.nvfp4_kv and decode_tokens:
+        if native_rows_done:
+            decode_tokens_left = 0
+        elif self.nvfp4_kv and decode_tokens and not decode_done:
             from flashinfer.sdsa.token_sparse import (
                 compact_nvfp4_kv_cache,
                 gather_nvfp4_kv_cache_by_position,
@@ -788,7 +1375,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 "union (once per request)" if union else "per-row",
                 _NVFP4_UNION_MIN_DECODES if union else 1,
                 rows_per_request,
-                _NVFP4_DECODE_FMHA_ROWS or "all",
+                self.decode_fmha_rows or "all (trtllm-gen's own config)",
             )
             if union:
                 # Each request's selected keys once: its rows overlap.
@@ -800,7 +1387,8 @@ class SdsaAttentionImpl(AttentionImpl):
                         min(end * rows_per_request, decode_tokens),
                     )
                     num_rows = (tokens.stop - tokens.start) * split
-                    compact_nvfp4_kv_cache(
+                    _snv_compact(
+                        compact_nvfp4_kv_cache,
                         (key_cache, value_cache),
                         block_scales,
                         self.topk_indices_buffer[tokens],
@@ -821,11 +1409,8 @@ class SdsaAttentionImpl(AttentionImpl):
                         tokens_per_program=_NVFP4_CONVERT_TOKENS,
                         num_warps=_NVFP4_CONVERT_WARPS,
                     )
-                    converted_attention(
-                        tokens,
-                        block_tables[:num_rows],
-                        counts[:num_rows],
-                        _NVFP4_DECODE_FMHA_ROWS,
+                    decode_attention(
+                        tokens, block_tables[:num_rows], counts[:num_rows]
                     )
             else:
                 per_launch = min(tokens_per_launch, fast_rows // top_k)
@@ -845,15 +1430,20 @@ class SdsaAttentionImpl(AttentionImpl):
                         tokens_per_program=_NVFP4_CONVERT_TOKENS,
                         num_warps=_NVFP4_CONVERT_WARPS,
                     )
-                    converted_attention(
-                        tokens,
-                        block_tables[:num_rows],
-                        counts[:num_rows],
-                        _NVFP4_DECODE_FMHA_ROWS,
+                    decode_attention(
+                        tokens, block_tables[:num_rows], counts[:num_rows]
                     )
             decode_tokens_left = 0
+            if (
+                self.nvfp4_native_check
+                and not decode_done
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                self.nvfp4_native_calls += 1
+                if self.nvfp4_native_calls % self.nvfp4_native_check == 0:
+                    native_check()
         else:
-            decode_tokens_left = decode_tokens
+            decode_tokens_left = 0 if decode_done else decode_tokens
         for start in range(0, decode_tokens_left, tokens_per_launch):
             stop = min(start + tokens_per_launch, decode_tokens_left)
             num_rows = (stop - start) * split
@@ -869,16 +1459,19 @@ class SdsaAttentionImpl(AttentionImpl):
             if self.decode_core == "fa4":
                 slots = slots[:, 0]
             per_token(self.decode_core, slice(start, stop), slots, counts[:num_rows])
-        if prefill is not None and self.nvfp4_kv:
+        def nvfp4_prefill(plan, kv, scales, token_base, plan_counts) -> None:
+            """TP's NVFP4 prefill core for `plan`'s tokens (the step's tokens
+            from token_base) over the cache pages `kv` / `scales`; their union
+            sizes are plan_counts' rows."""
             from flashinfer.sdsa.token_sparse import compact_nvfp4_kv_cache
 
             # The step's plan, made by its first layer: each request's selected
             # keys once, its tokens' rows holding key positions.
-            assert prefill.keep_positions
-            if prefill.nvfp4_launches is None:
+            assert plan.keep_positions
+            if plan.nvfp4_launches is None:
                 launches, groups = _nvfp4_prefill_launches(
-                    prefill.query_lens,
-                    prefill.context_lens,
+                    plan.query_lens,
+                    plan.context_lens,
                     top_k,
                     fast_rows,
                     min(max_tokens, _CORE_MAX_ROWS),
@@ -889,14 +1482,14 @@ class SdsaAttentionImpl(AttentionImpl):
                     np.arange(len(groups), dtype=np.int32), groups[:, 2]
                 )
                 columns = [groups[:, i].copy() for i in (0, 3, 4)]
-                prefill.nvfp4_launches = [
+                plan.nvfp4_launches = [
                     launches,
                     async_tensor_h2d(token_groups, device, torch.int32),
                     async_tensor_h2d(columns[0].astype(np.int32), device),
                     async_tensor_h2d(columns[1], device, torch.int64),
                     async_tensor_h2d(columns[2].astype(np.int32), device),
                 ]
-            launches, token_groups, requests, offsets, dense = prefill.nvfp4_launches
+            launches, token_groups, requests, offsets, dense = plan.nvfp4_launches
             logger.info_once(
                 "SDSA NVFP4 prefill: once-per-request conversion (dense when a "
                 "chunk's rows x %d >= its context, else union), FMHA launches of "
@@ -906,13 +1499,14 @@ class SdsaAttentionImpl(AttentionImpl):
             )
             for begin, end, first, stop, region in launches:
                 num_rows = stop - first
-                compact_nvfp4_kv_cache(
-                    (key_cache, value_cache),
-                    block_scales,
-                    prefill.unions[first:stop],
+                _snv_compact(
+                    compact_nvfp4_kv_cache,
+                    kv,
+                    scales,
+                    plan.unions[first:stop],
                     token_groups[first:stop],
                     requests[begin:end],
-                    prefill.block_table,
+                    plan.block_table,
                     offsets[begin:end],
                     out=converted,
                     block_tables=block_tables,
@@ -926,16 +1520,45 @@ class SdsaAttentionImpl(AttentionImpl):
                     group_dense=dense[begin:end],
                     # Valid counts: TP ranks all-gather only the rows' columns
                     # that short contexts can fill; later ones may be stale.
-                    lengths=self.valid_counts_buffer[first:stop],
+                    lengths=plan_counts[first:stop],
                     tokens_per_program=_NVFP4_CONVERT_TOKENS,
                     num_warps=_NVFP4_CONVERT_WARPS,
                 )
                 converted_attention(
-                    slice(decode_tokens + first, decode_tokens + stop),
+                    slice(token_base + first, token_base + stop),
                     block_tables[:num_rows],
                     counts[:num_rows],
                     _NVFP4_PREFILL_FMHA_ROWS,
                 )
+
+        def gathered_kv(gather):
+            """DCP: the round's requests' core K/V gathered into TP's paging."""
+            pages = gather_prefill_pages(
+                dcp_comm.group,
+                dcp_pages,
+                gather,
+                gather_buffer,
+                core_page_regions(self.head_size, PAGE),
+            )
+            keys, values = pages.view(-1, *kv_cache.shape[1:]).chunk(2, dim=1)
+            keys, key_scales = nvfp4_split_data_scale(keys)
+            values, value_scales = nvfp4_split_data_scale(values)
+            return (keys, values), (key_scales, value_scales)
+
+        if self.dcp_world_size > 1 and prefill is not None:
+            assert indexer.dcp_rounds is not None
+            for plan, gather, token_start in indexer.dcp_rounds:
+                kv, scales = gathered_kv(gather)
+                base = decode_tokens + token_start
+                nvfp4_prefill(plan, kv, scales, base, self.valid_counts_buffer[base:])
+        elif prefill is not None and self.nvfp4_kv:
+            nvfp4_prefill(
+                prefill,
+                (key_cache, value_cache),
+                block_scales,
+                decode_tokens,
+                self.valid_counts_buffer,
+            )
         elif prefill is not None:
             tokens, unions = slice(decode_tokens, num_tokens), prefill.unions
             sizes = self.valid_counts_buffer[: len(unions)]
@@ -960,3 +1583,336 @@ class SdsaAttentionImpl(AttentionImpl):
                     tokens = slice(first, first + len(slots))
                     per_token(prefill.core, tokens, slots, sizes[part])
         return output[:num_tokens]
+
+    def _dcp_native_check(
+        self,
+        q: torch.Tensor,
+        ref_out: torch.Tensor,
+        ref_lse: torch.Tensor,
+        kv: tuple[torch.Tensor, torch.Tensor],
+        block_scales: tuple[torch.Tensor, torch.Tensor],
+        indexer: SdsaIndexerMetadata,
+        kept: torch.Tensor,
+        num_rows: int,
+        rows_per_request: int,
+        top_k: int,
+        bmm1_scale: float,
+        bmm2_scale: float,
+    ) -> None:
+        """VLLM_SDSA_NVFP4_NATIVE_CHECK under DCP (debug, eager launches
+        only): the native kernel next to the conversion path's partial
+        outputs and LSEs of this rank's rows with kept keys; running
+        bitwise-equal fraction, mean / max |diff|, LSE max |diff| and the
+        decode rows' kept union / selected keys, logged every 20 checks."""
+        from vllm.models.nemotron_shortcut.nvidia.sdsa import nvfp4_native as nv
+
+        heads = q.shape[1]
+        block_n, warps, stages, splits = nv.launch_config(
+            heads, num_rows, num_compute_units(q.device.index)
+        )
+        got = torch.empty_like(ref_out)
+        got_lse = torch.empty_like(ref_lse)
+        nv.nvfp4_native_decode(
+            q if q.is_contiguous() else q.contiguous(),
+            kv,
+            block_scales,
+            self.topk_indices_buffer[:num_rows],
+            indexer.token_requests[:num_rows],
+            indexer.block_table,
+            bmm1_scale,
+            bmm2_scale,
+            got,
+            lengths=kept,
+            lse=got_lse,
+            top_k=top_k,
+            splits=splits,
+            block_n=block_n,
+            num_warps=warps,
+            num_stages=stages,
+        )
+        live = kept > 0
+        ref, new = ref_out[live].float(), got[live].float()
+        st = self.nvfp4_native_stats
+        d = (new - ref).abs()
+        fin = torch.isfinite(ref_lse[live])
+        st["checks"] = st.get("checks", 0) + 1
+        st["values"] = st.get("values", 0) + ref.numel()
+        st["bitwise"] = st.get("bitwise", 0) + int(
+            (got[live].view(torch.int16) == ref_out[live].view(torch.int16)).sum()
+        )
+        st["sum_abs"] = st.get("sum_abs", 0.0) + float(d.sum())
+        st["max_abs"] = max(st.get("max_abs", 0.0), float(d.max()) if d.numel() else 0.0)
+        st["sum_ref_abs"] = st.get("sum_ref_abs", 0.0) + float(ref.abs().sum())
+        if bool(fin.any()):
+            ld = (got_lse[live][fin] - ref_lse[live][fin]).abs().max()
+            st["lse_max"] = max(st.get("lse_max", 0.0), float(ld))
+        if rows_per_request > 1:
+            n = min(num_rows // rows_per_request, 8)
+            pos = self.topk_indices_buffer[: n * rows_per_request]
+            ks = kept[: n * rows_per_request]
+            for r in range(n):
+                sel = [
+                    pos[r * rows_per_request + i, : int(ks[r * rows_per_request + i])]
+                    for i in range(rows_per_request)
+                ]
+                keys = torch.cat(sel)
+                st["union_keys"] = st.get("union_keys", 0) + int(torch.unique(keys).numel())
+                st["sel_keys"] = st.get("sel_keys", 0) + int(keys.numel())
+        if st["checks"] % 20 == 1:
+            logger.info(
+                "SDSA DCP NVFP4 native check (%d launches, %d values): bitwise %.4f, "
+                "mean |diff| %.3g (mean |out| %.3g), max |diff| %.3g, LSE max |diff| "
+                "%.3g; decode kept union / selected keys %.3f",
+                st["checks"],
+                st["values"],
+                st["bitwise"] / max(1, st["values"]),
+                st["sum_abs"] / max(1, st["values"]),
+                st["sum_ref_abs"] / max(1, st["values"]),
+                st["max_abs"],
+                st.get("lse_max", 0.0),
+                st.get("union_keys", 0) / max(1, st.get("sel_keys", 0)),
+            )
+
+    def _forward_dcp(
+        self,
+        *,
+        query: torch.Tensor,
+        output: torch.Tensor,
+        indexer: SdsaIndexerMetadata,
+        comm,
+        partial: torch.Tensor,
+        partial_lse: torch.Tensor,
+        counters: torch.Tensor,
+        kv: tuple[torch.Tensor, torch.Tensor],
+        block_scales: tuple[torch.Tensor, torch.Tensor],
+        scales: tuple[float, float],
+        workspace: torch.Tensor,
+        converted: torch.Tensor,
+        compact: tuple[torch.Tensor, ...],
+        row_offsets: torch.Tensor,
+        decode_groups: int,
+        decode_region: int,
+        block_tables: torch.Tensor,
+        counts: torch.Tensor,
+        zero_row: int,
+        union: bool | None = None,
+    ) -> None:
+        """DCP (sdsa/dcp.py): every row attends with all heads over this
+        rank's share of its Top-K (local positions at the front of the Top-K
+        buffer's row, their number in the valid-counts buffer), each kept key
+        converted from NVFP4 once per request (rows of one request) or per row;
+        the ranks' outputs merge by their LSEs and this rank keeps its heads,
+        in `output`."""
+        from flashinfer.decode import trtllm_batch_decode_with_kv_cache
+        from flashinfer.sdsa.token_sparse import compact_nvfp4_kv_cache
+
+        from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
+            fmha_config_setter,
+            one_launch_split,
+        )
+
+        rows_per_request = indexer.decode_rows
+        requests = indexer.num_decodes
+        num_rows = requests * rows_per_request
+        if num_rows == 0:
+            return
+        max_tokens, top_k = self.topk_indices_buffer.shape
+        split = self.dcp_requests_per_token
+        heads = self.dcp_heads // split
+        query_all = comm.gather_query(
+            query[:num_rows].view(num_rows, self.num_heads, self.head_size)
+        )
+        keys, values = converted.chunk(2, dim=-1)
+        bmm1_scale, bmm2_scale = scales
+        out_scale = 1.0
+        if _DCP_FMHA_UNIT_BMM2 and getattr(comm, "supports_output_scale", False):
+            bmm2_scale, out_scale = 1.0, bmm2_scale
+        out, lse = partial[:num_rows], partial_lse[:num_rows]
+        # The combine may want them in its own (symmetric) buffers.
+        own = getattr(comm, "partial_buffers", lambda rows: None)(num_rows)
+        if own is not None:
+            out, lse = own
+        kept = self.valid_counts_buffer
+
+        def attend(tokens: slice, tables: torch.Tensor, lengths: torch.Tensor):
+            q = query_all[tokens].reshape(len(lengths), heads, self.head_size)
+            o = out[tokens].view_as(q)
+            stats = lse[tokens].view(len(lengths), heads)
+            step = _DCP_FMHA_CONFIG_ROWS
+            for begin in range(0, len(lengths), _DCP_FMHA_LAUNCH_ROWS):
+                end = min(begin + _DCP_FMHA_LAUNCH_ROWS, len(lengths))
+                full = one_launch_split(end - begin, step) if step else 0
+                ranges = ([(begin, begin + full, step)] if full else []) + [
+                    (first, min(first + (step or end), end), 0)
+                    for first in range(begin + full, end, step or end)
+                ]
+                for first, stop, config in ranges:
+                    part = slice(first, stop)
+                    if config:
+                        fmha_config_setter()(config)  # type: ignore[misc]
+                    try:
+                        trtllm_batch_decode_with_kv_cache(
+                            q[part],
+                            (keys, values),
+                            workspace,
+                            tables[part],
+                            lengths[part],
+                            top_k,
+                            bmm1_scale=bmm1_scale,
+                            bmm2_scale=bmm2_scale,
+                            out=o[part],
+                            backend="trtllm-gen",
+                            uses_shared_paged_kv_idx=False,
+                            multi_ctas_kv_counter_buffer=counters,
+                            sparse_top_k=top_k,
+                            lse=stats[part],
+                        )
+                    finally:
+                        if config:
+                            fmha_config_setter()(0)  # type: ignore[misc]
+
+        tokens_per_launch = min(max_tokens, _CORE_MAX_ROWS) // split
+        compact_scratch, bitmap, group_ids, decode_offsets = compact
+        native = False
+        if self.nvfp4_native and split == 1:
+            # VLLM_SDSA_NVFP4_NATIVE: every row attends over its kept keys
+            # straight from the NVFP4 cache (sdsa/nvfp4_native.py), with its
+            # base-2 LSE for the merge; no conversion launches.
+            from vllm.models.nemotron_shortcut.nvidia.sdsa import nvfp4_native as nv
+
+            capturing = torch.cuda.is_current_stream_capturing()
+            try:
+                block_n, warps, stages, splits = nv.launch_config(
+                    heads, num_rows, num_compute_units(query.device.index)
+                )
+                slots, part = nv.scratch_views(
+                    block_tables, converted, num_rows, top_k, heads, splits
+                )
+                q = query_all[:num_rows].reshape(num_rows, heads, self.head_size)
+                nv.nvfp4_native_decode(
+                    q if q.is_contiguous() else q.contiguous(),
+                    kv,
+                    block_scales,
+                    self.topk_indices_buffer[:num_rows],
+                    indexer.token_requests[:num_rows],
+                    indexer.block_table,
+                    bmm1_scale,
+                    bmm2_scale,
+                    out[:num_rows].view(num_rows, heads, self.head_size),
+                    lengths=kept[:num_rows],
+                    lse=lse[:num_rows].view(num_rows, heads),
+                    top_k=top_k,
+                    slots=slots,
+                    part=part,
+                    splits=splits,
+                    block_n=block_n,
+                    num_warps=warps,
+                    num_stages=stages,
+                )
+                native = True
+            except Exception as e:  # host-side refusal (compile, shapes)
+                if capturing:
+                    raise
+                logger.warning(
+                    "SDSA DCP NVFP4 native decode failed on %d rows (%s): this "
+                    "layer takes the conversion path from now on",
+                    num_rows,
+                    e,
+                )
+                self.nvfp4_native = False
+        convert: dict = dict(
+            out=converted,
+            block_tables=block_tables,
+            seq_lens=counts,
+            scratch=compact_scratch,
+            bitmap=bitmap,
+            max_keys=self.max_keys,
+            zero_row=zero_row,
+            requests_per_row=split,
+            tokens_per_program=_NVFP4_CONVERT_TOKENS,
+            num_warps=_NVFP4_CONVERT_WARPS,
+        )
+        if union is None:  # MDG's padded calls pass the unpadded batch's choice
+            union = rows_per_request > 1 and requests >= _NVFP4_UNION_MIN_DECODES
+        if native:
+            pass
+        elif union:
+            # Each request's kept keys once: its rows overlap.
+            per_launch = min(decode_groups, tokens_per_launch // rows_per_request)
+            for first in range(0, requests, per_launch):
+                end = min(first + per_launch, requests)
+                tokens = slice(first * rows_per_request, end * rows_per_request)
+                count = (tokens.stop - tokens.start) * split
+                compact_nvfp4_kv_cache(
+                    kv,
+                    block_scales,
+                    self.topk_indices_buffer[tokens],
+                    indexer.token_requests[tokens],
+                    group_ids[first:end],
+                    indexer.block_table,
+                    decode_offsets[: end - first],
+                    max_capacity=decode_region,
+                    group_base=first,
+                    lengths=kept[tokens],
+                    **convert,
+                )
+                attend(tokens, block_tables[:count], counts[:count])
+        else:
+            # Each row its own group: only its kept keys are converted.
+            per_launch = min(len(row_offsets), tokens_per_launch)
+            for start in range(0, num_rows, per_launch):
+                stop = min(start + per_launch, num_rows)
+                tokens = slice(start, stop)
+                count = (stop - start) * split
+                compact_nvfp4_kv_cache(
+                    kv,
+                    block_scales,
+                    self.topk_indices_buffer[tokens],
+                    group_ids[start:stop],
+                    indexer.token_requests[tokens],
+                    indexer.block_table,
+                    row_offsets[: stop - start],
+                    max_capacity=top_k,
+                    group_base=start,
+                    lengths=kept[tokens],
+                    **convert,
+                )
+                attend(tokens, block_tables[:count], counts[:count])
+        if (
+            not native
+            and self.nvfp4_native_check
+            and split == 1
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            self.nvfp4_native_calls += 1
+            if self.nvfp4_native_calls % self.nvfp4_native_check == 0:
+                self._dcp_native_check(
+                    query_all[:num_rows].reshape(num_rows, heads, self.head_size),
+                    out[:num_rows].view(num_rows, heads, self.head_size),
+                    lse[:num_rows].view(num_rows, heads),
+                    kv,
+                    block_scales,
+                    indexer,
+                    kept[:num_rows],
+                    num_rows,
+                    rows_per_request,
+                    top_k,
+                    bmm1_scale,
+                    bmm2_scale,
+                )
+        # A row may keep none of its Top-K here: weight it 0 in the merge (one
+        # fill per run, not per launch; the one-wave combine reads the kept
+        # counts itself).
+        into = own is not None and out_scale == 1.0 and getattr(comm, "combines_into", False)
+        if not (into and getattr(comm, "folds_lse_mask", lambda rows: False)(num_rows)):
+            lse.masked_fill_(kept[:num_rows, None] == 0, float("-inf"))
+        dest = output[:num_rows].view(num_rows, -1)
+        if into:
+            comm.combine(out, lse, dest=dest)
+            return
+        merged = (
+            comm.combine(out, lse, out_scale)
+            if out_scale != 1.0
+            else comm.combine(out, lse)
+        )
+        dest.copy_(merged.view(num_rows, -1))

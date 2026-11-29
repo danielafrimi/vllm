@@ -141,6 +141,7 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
+from vllm.v1.worker.step_log import wrap_execute_model, wrap_sample_tokens
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -543,6 +544,15 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
+            if os.environ.get("VLLM_NM4_PIN_NUMA") == "1":
+                # opt-in lever (off by default): pin this worker to its GPU's
+                # NUMA node (vllm/v1/worker/nm4_numa.py)
+                from vllm.v1.worker.nm4_numa import pin_to_gpu_numa
+
+                try:
+                    logger.warning("NM4 NUMA pin: %s", pin_to_gpu_numa(self.device.index))
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("NM4 NUMA pin failed: %r", e)
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -1506,6 +1516,7 @@ class Worker(WorkerBase):
     @torch.inference_mode()
     @with_gpu_sync_check
     @finish_iteration_timing
+    @wrap_sample_tokens
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
@@ -1514,6 +1525,7 @@ class Worker(WorkerBase):
     @torch.inference_mode()
     @with_gpu_sync_check
     @start_iteration_timing
+    @wrap_execute_model
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:

@@ -175,6 +175,26 @@ if TYPE_CHECKING:
     VLLM_ROCM_PARALLEL_INDEX_TOPK: bool = False
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
+    VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT: bool = False
+    VLLM_MAMBA_ALIGN_ADMIT_SKIP: bool = False
+    VLLM_NM4_RQ: str = ""
+    VLLM_NM4_SP: int = 0
+    VLLM_NM4_SP_RS: bool = False
+    VLLM_NM4_SP_FC2_ROWS: bool = False
+    VLLM_NM4_SP_IDX_ROWS: bool = False
+    VLLM_SDSA_DECODE_FMHA_NATURAL: bool = False
+    VLLM_SDSA_NVFP4_NATIVE: bool = False
+    VLLM_SDSA_NVFP4_NATIVE_CHECK: int = 0
+    VLLM_STEP_LOG_DIR: str | None = None
+    VLLM_STEP_LOG_RANKS: str = "0"
+    VLLM_STEP_LOG_PHASES: bool = False
+    VLLM_AB_ALT: str = ""
+    VLLM_AB_ALT_STEPS: str = "mixed"
+    VLLM_AB_ALT_PHASE: int = 0
+    VLLM_NM4_FUSED_TOPK: bool = False
+    VLLM_NM4_FP4_TACTICS: str = ""
+    VLLM_NM4_FP4_TACTICS_LOG: str = "/tmp/nm4_fp4_tactics"
+    VLLM_NM4_MOE_FC1: str = ""
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
@@ -194,6 +214,18 @@ if TYPE_CHECKING:
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
+    VLLM_DP_SESSION_AFFINITY: bool = False
+    VLLM_DP_SESSION_AFFINITY_BLOCK_TOKENS: int = 256
+    VLLM_DP_SESSION_AFFINITY_MAX_TOKENS: int = 0
+    VLLM_DP_SESSION_AFFINITY_TTL_S: float = 3600.0
+    VLLM_DP_SESSION_AFFINITY_MAX_ENTRIES: int = 2_000_000
+    VLLM_DP_SESSION_AFFINITY_FORK_MIN_TOKENS: int = 32768
+    VLLM_DP_SESSION_AFFINITY_KV_HIGH: float = 0.95
+    VLLM_DP_SESSION_AFFINITY_KV_MARGIN: float = 0.10
+    VLLM_DP_SESSION_AFFINITY_IMBALANCE: float = 1.5
+    VLLM_DP_SESSION_AFFINITY_SLACK: float = 0.05
+    VLLM_DP_SESSION_AFFINITY_STATS_S: float = 60.0
+    VLLM_DP_SESSION_AFFINITY_LOG: str | None = None
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
     VLLM_RAY_DP_PACK_STRATEGY: Literal["strict", "fill", "span"] = "strict"
     VLLM_RAY_DP_PLACEMENT_NODE_IPS: str = ""
@@ -1548,6 +1580,114 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_LOG_BATCHSIZE_INTERVAL": lambda: float(
         os.getenv("VLLM_LOG_BATCHSIZE_INTERVAL", "-1")
     ),
+    # Hybrid (attention + Mamba align) prefix caching: hold each request's
+    # prompt-boundary Mamba state (the state a resend or the next turn resumes
+    # from) until the request is freed, and free a finished request's attention
+    # groups before its Mamba groups. Scheduler-side only.
+    "VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT": lambda: bool(
+        int(os.getenv("VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT", "0"))
+    ),
+    # Mamba align admission: when a waiting request's chunk is clipped to zero
+    # tokens (less than one block of token budget left), skip to the next
+    # waiting request instead of stopping the waiting queue for the step.
+    "VLLM_MAMBA_ALIGN_ADMIT_SKIP": lambda: bool(
+        int(os.getenv("VLLM_MAMBA_ALIGN_ADMIT_SKIP", "0"))
+    ),
+    # Nemotron Shortcut residual / quant folds (resid_quant.py): a comma list of
+    # resid_q, fc1_q8, moe_add, gnorm_q, relu2_q, gdp_nozero, or "all". Changes
+    # the traced graph, so it is part of the compile-cache key. Default off.
+    "VLLM_NM4_RQ": lambda: os.getenv("VLLM_NM4_RQ", ""),
+    # Nemotron Shortcut sequence-parallel block boundaries (sp_resid.py): forwards
+    # of at least this many rows (mixed steps) reduce, run the residual and the
+    # replicated layers on this rank's rows and all-gather; 0 = off (default).
+    # Changes the traced graph: part of the compile-cache key.
+    "VLLM_NM4_SP": lambda: int(os.getenv("VLLM_NM4_SP", "0") or 0),
+    # With VLLM_NM4_SP: an exact reduce-scatter (FlashInfer's two-shot arithmetic)
+    # instead of today's all-reduce + rows, where FlashInfer's all-reduce serves.
+    "VLLM_NM4_SP_RS": lambda: os.getenv("VLLM_NM4_SP_RS", "0") == "1",
+    # With VLLM_NM4_SP: the MoE latent fc2 on this rank's rows instead of all rows
+    # (faster; not bit-identical: its FP8 GEMM tactic depends on M).
+    "VLLM_NM4_SP_FC2_ROWS": lambda: os.getenv("VLLM_NM4_SP_FC2_ROWS", "0") == "1",
+    # With VLLM_NM4_SP: the SDSA indexer q / k GEMMs on this rank's rows instead of at
+    # today's M (faster; not bit-identical: its FP8 GEMM tactic depends on M).
+    "VLLM_NM4_SP_IDX_ROWS": lambda: os.getenv("VLLM_NM4_SP_IDX_ROWS", "0") == "1",
+    # Nemotron 4 SDSA with an NVFP4 KV cache: the trtllm-gen FMHA over each
+    # decode conversion launch's rows (MTP verify and draft rows, and the
+    # decode rows of mixed steps) runs as ONE launch in trtllm-gen's own
+    # launch config for that many rows, instead of 32-row blocks in the config
+    # of a 32-row launch (FlashInfer's config batch: each row's 2,048 keys split
+    # over 4 CTAs). Same precision, another KV partition / summation order:
+    # outputs are not bit-identical to the 32-row blocks. Read once per layer
+    # at construction; it stays in the compile-cache key.
+    "VLLM_SDSA_DECODE_FMHA_NATURAL": lambda: bool(
+        int(os.getenv("VLLM_SDSA_DECODE_FMHA_NATURAL", "0"))
+    ),
+    # Nemotron 4 SDSA with an NVFP4 KV cache: decode rows (MTP verify and draft
+    # rows, and the decode rows of mixed steps) attend straight from the NVFP4
+    # cache (sdsa/nvfp4_native.py: no compaction, no FP8 workspace, no per-row
+    # gather) instead of converting their selected keys to FP8 for trtllm-gen.
+    # Same K/V bytes and precision (E4M3 Q/K/V/P, FP32 softmax, BF16 output);
+    # another kernel, so not bit-identical. Read once per layer at
+    # construction (host side); default off. A host-side refusal on the first
+    # (eager) call falls back to the conversion path for good.
+    "VLLM_SDSA_NVFP4_NATIVE": lambda: bool(
+        int(os.getenv("VLLM_SDSA_NVFP4_NATIVE", "0"))
+    ),
+    # Debug (kernel-level check on served inputs): N > 0 runs the native decode
+    # kernel next to the active path on every N-th eager decode launch (mixed
+    # steps), compares the outputs and logs running statistics (and the decode
+    # requests' union sizes). Host syncs; never during graph capture. Default 0.
+    "VLLM_SDSA_NVFP4_NATIVE_CHECK": lambda: int(
+        os.getenv("VLLM_SDSA_NVFP4_NATIVE_CHECK", "0")
+    ),
+    # Per-step log (vllm/v1/worker/step_log.py): if set, the TP-rank-0 worker of
+    # each engine appends one CSV row per executed step to a file in this dir.
+    "VLLM_STEP_LOG_DIR": lambda: os.getenv("VLLM_STEP_LOG_DIR") or None,
+    # Which workers write the step log: "0" (TP rank 0 of each engine) or "all".
+    "VLLM_STEP_LOG_RANKS": env_with_choices("VLLM_STEP_LOG_RANKS", "0", ["0", "all"]),
+    # With the step log: host time by call site per step to
+    # <steplog csv>.phases.jsonl (vllm/v1/worker/host_phases.py).
+    "VLLM_STEP_LOG_PHASES": lambda: bool(int(os.getenv("VLLM_STEP_LOG_PHASES", "0"))),
+    # In-run A/B (vllm/v1/worker/step_log.py): "+"-separated lever names. Code
+    # gated by step_log.ab_on(<lever>, default) is on in every other alternated
+    # step and off in the others. Empty: off.
+    "VLLM_AB_ALT": lambda: os.getenv("VLLM_AB_ALT", ""),
+    # Steps that alternate: "mixed" (steps carrying prefill), "decode" or "all".
+    "VLLM_AB_ALT_STEPS": env_with_choices(
+        "VLLM_AB_ALT_STEPS", "mixed", ["mixed", "decode", "all"]
+    ),
+    # 0: levers on in odd-numbered alternated steps; 1: in even-numbered ones.
+    "VLLM_AB_ALT_PHASE": lambda: int(os.getenv("VLLM_AB_ALT_PHASE", "0")),
+    # Nemotron Shortcut MoE routing as one Triton kernel
+    # (fused_moe/router/fused_logit_bias_topk.py): the logit-space router's
+    # top-k(logits + bias), sigmoid weights, renormalize and scale, and the
+    # uniform routing simulation's top-k of its random scores (same draws).
+    # Same ids in the same order and bitwise equal weights as the torch chains
+    # it replaces. In the compile-cache key. Default off.
+    "VLLM_NM4_FUSED_TOPK": lambda: bool(int(os.getenv("VLLM_NM4_FUSED_TOPK", "0"))),
+    # Per-shape tactic table for the served dense NVFP4 GEMM (FlashInfer's
+    # CuTe-DSL SM100 kernel, kernels/linear/nvfp4/nm4_fp4_tactics.py):
+    # "<table.json>" runs a flashinfer_mm_fp4 call whose (N, K, M) has an
+    # entry with the table's tactic (tile / cluster / swap / prefetch / deep-K
+    # of the same persistent kernel, never split-K) instead of FlashInfer's
+    # untuned per-power-of-two-bucket tactic; "check:<table.json>" also runs
+    # the served tactic on the same operands outside CUDA-graph capture and
+    # logs per call to VLLM_NM4_FP4_TACTICS_LOG. Same K order into the same
+    # FP32 accumulator: bit-identical outputs. Runtime dispatch inside the
+    # opaque flashinfer_mm_fp4 custom op: not in the compile-cache key.
+    # Default off (unset or empty).
+    "VLLM_NM4_FP4_TACTICS": lambda: os.getenv("VLLM_NM4_FP4_TACTICS", ""),
+    "VLLM_NM4_FP4_TACTICS_LOG": lambda: os.getenv(
+        "VLLM_NM4_FP4_TACTICS_LOG", "/tmp/nm4_fp4_tactics"
+    ),
+    # Exact rewrites of FlashInfer's pre-FC2 GEMM1 epilogue for the Nemotron
+    # Shortcut NVFP4 experts (models/nemotron_shortcut/nvidia/moe/fc1_epi.py):
+    # comma list of "p2div" (div.full(v, L) as v * (1 / L) for a power-of-two
+    # clamp L), "afold" (1 / L folded into alpha on full tiles), "pk" (packed
+    # f32x2 multiplies) and "bfch" (relu and square on packed BF16 pairs). The
+    # same output bits (see fc1_epi.py for the exact domain); applied only to
+    # the FlashInfer build it was written against. Default off (unset/empty).
+    "VLLM_NM4_MOE_FC1": lambda: os.getenv("VLLM_NM4_MOE_FC1", ""),
     "VLLM_DISABLE_COMPILE_CACHE": disable_compile_cache,
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.
@@ -1605,6 +1745,68 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DP_MASTER_IP": lambda: os.getenv("VLLM_DP_MASTER_IP", "127.0.0.1"),
     # Port of the master node in the data parallel setting
     "VLLM_DP_MASTER_PORT": lambda: int(os.getenv("VLLM_DP_MASTER_PORT", "0")),
+    # DP session affinity for the internal DP load balancer of the Rust
+    # frontend (VLLM_USE_RUST_FRONTEND=1; the Rust process reads these from its
+    # inherited environment, see rust/src/engine-core-client/src/client/
+    # dp_affinity.rs). Off by default. When on, a request without an explicit
+    # X-data-parallel-rank goes to the DP engine that already holds the longest
+    # prefix of its prompt (chained hashes of the prompt's token blocks, salted
+    # by cache_salt and LoRA), so the turns of a multi-turn session share one
+    # engine's prefix cache, unless that engine is overloaded (KV guard /
+    # imbalance guard below), in which case the session moves once. New
+    # sessions go to the engine with the lowest load = KV share (max of the
+    # engine's reported KV usage and in-flight prompt tokens / KV capacity)
+    # plus slot share (requests / max_num_seqs). Prompt content and live load
+    # only; the output length is never used.
+    "VLLM_DP_SESSION_AFFINITY": lambda: (
+        os.getenv("VLLM_DP_SESSION_AFFINITY", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    # Tokens per hashed prompt block (rounded up to a multiple of 8).
+    "VLLM_DP_SESSION_AFFINITY_BLOCK_TOKENS": lambda: int(
+        os.getenv("VLLM_DP_SESSION_AFFINITY_BLOCK_TOKENS", "256")
+    ),
+    # Hash only the first N prompt tokens (0 = the whole prompt).
+    "VLLM_DP_SESSION_AFFINITY_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_DP_SESSION_AFFINITY_MAX_TOKENS", "0")
+    ),
+    # Forget prefixes not routed for this many seconds.
+    "VLLM_DP_SESSION_AFFINITY_TTL_S": lambda: float(
+        os.getenv("VLLM_DP_SESSION_AFFINITY_TTL_S", "3600")
+    ),
+    # Hard cap on remembered prefix blocks (oldest dropped first).
+    "VLLM_DP_SESSION_AFFINITY_MAX_ENTRIES": lambda: int(
+        os.getenv("VLLM_DP_SESSION_AFFINITY_MAX_ENTRIES", "2000000")
+    ),
+    # A match that ends where two prompts diverged (shared system prompt, fork
+    # point) only counts as the same session from this many tokens on.
+    "VLLM_DP_SESSION_AFFINITY_FORK_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_DP_SESSION_AFFINITY_FORK_MIN_TOKENS", "32768")
+    ),
+    # KV guard: a session leaves its engine if that engine's KV share would
+    # exceed KV_HIGH with this prompt while another engine stays below
+    # KV_HIGH - KV_MARGIN.
+    "VLLM_DP_SESSION_AFFINITY_KV_HIGH": lambda: float(
+        os.getenv("VLLM_DP_SESSION_AFFINITY_KV_HIGH", "0.95")
+    ),
+    "VLLM_DP_SESSION_AFFINITY_KV_MARGIN": lambda: float(
+        os.getenv("VLLM_DP_SESSION_AFFINITY_KV_MARGIN", "0.10")
+    ),
+    # Imbalance guard: ... or if its load exceeds IMBALANCE * mean + SLACK.
+    "VLLM_DP_SESSION_AFFINITY_IMBALANCE": lambda: float(
+        os.getenv("VLLM_DP_SESSION_AFFINITY_IMBALANCE", "1.5")
+    ),
+    "VLLM_DP_SESSION_AFFINITY_SLACK": lambda: float(
+        os.getenv("VLLM_DP_SESSION_AFFINITY_SLACK", "0.05")
+    ),
+    # Interval of the periodic INFO summary of routing decisions (0 = never).
+    "VLLM_DP_SESSION_AFFINITY_STATS_S": lambda: float(
+        os.getenv("VLLM_DP_SESSION_AFFINITY_STATS_S", "60")
+    ),
+    # Optional CSV file with one line per routing decision (for tests).
+    "VLLM_DP_SESSION_AFFINITY_LOG": lambda: (
+        os.getenv("VLLM_DP_SESSION_AFFINITY_LOG") or None
+    ),
     # Randomize inputs during dummy runs when using Data Parallel
     "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": lambda: (
         os.environ.get("VLLM_RANDOMIZE_DP_DUMMY_INPUTS", "0") == "1"
@@ -2527,6 +2729,26 @@ def compile_factors() -> dict[str, object]:
         "VLLM_USE_MODELSCOPE",
         "VLLM_RINGBUFFER_WARNING_INTERVAL",
         "VLLM_DEBUG_DUMP_PATH",
+        # Scheduler-side KV block lifetime and admission order; no effect on
+        # compiled graphs.
+        "VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT",
+        "VLLM_MAMBA_ALIGN_ADMIT_SKIP",
+        # Step log and in-run A/B (vllm/v1/worker/step_log.py): runtime-only;
+        # ab_on() returns its default outside executed steps, so traced graphs
+        # never see the A/B state.
+        "VLLM_STEP_LOG_DIR",
+        "VLLM_STEP_LOG_RANKS",
+        "VLLM_STEP_LOG_PHASES",
+        # SDSA native-decode check (debug): host-side comparison on eager decode
+        # launches only, never inside traced or captured code.
+        "VLLM_SDSA_NVFP4_NATIVE_CHECK",
+        "VLLM_AB_ALT",
+        "VLLM_AB_ALT_STEPS",
+        "VLLM_AB_ALT_PHASE",
+        # Dense NVFP4 tactic table (nm4_fp4_tactics.py): runtime-only, inside
+        # the opaque flashinfer_mm_fp4 custom op; traced graphs do not change.
+        "VLLM_NM4_FP4_TACTICS",
+        "VLLM_NM4_FP4_TACTICS_LOG",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
         # Runtime memory-plan persistence; does not affect compiled graphs.
@@ -2542,6 +2764,19 @@ def compile_factors() -> dict[str, object]:
         "VLLM_SERVER_DEV_MODE",
         "VLLM_DP_MASTER_IP",
         "VLLM_DP_MASTER_PORT",
+        # Request routing between DP engines; no effect on compiled graphs.
+        "VLLM_DP_SESSION_AFFINITY",
+        "VLLM_DP_SESSION_AFFINITY_BLOCK_TOKENS",
+        "VLLM_DP_SESSION_AFFINITY_MAX_TOKENS",
+        "VLLM_DP_SESSION_AFFINITY_TTL_S",
+        "VLLM_DP_SESSION_AFFINITY_MAX_ENTRIES",
+        "VLLM_DP_SESSION_AFFINITY_FORK_MIN_TOKENS",
+        "VLLM_DP_SESSION_AFFINITY_KV_HIGH",
+        "VLLM_DP_SESSION_AFFINITY_KV_MARGIN",
+        "VLLM_DP_SESSION_AFFINITY_IMBALANCE",
+        "VLLM_DP_SESSION_AFFINITY_SLACK",
+        "VLLM_DP_SESSION_AFFINITY_STATS_S",
+        "VLLM_DP_SESSION_AFFINITY_LOG",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
         "VLLM_MODEL_REDIRECT_PATH",

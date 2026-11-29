@@ -16,6 +16,7 @@ hidden. Prefer utility functions defined elsewhere and call them from here,
 instead of embedding feature-specific logic directly.
 """
 
+import os
 import functools
 import gc
 import time
@@ -89,6 +90,9 @@ from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
     ModelRunnerOutput,
+)
+from vllm.v1.sample.ops.topk_topp_triton import (
+    set_dispatch_rows as set_topp_dispatch_rows,
 )
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
@@ -204,6 +208,12 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+# Opt-in (DCP4 stage 2 fix screen): batch-sharded sampling for verify batches of
+# more logits rows than one verification chunk, as long as each TP rank's share
+# fits one (the default keeps the global one-chunk bound).
+_BATCH_SHARD_PER_RANK_CHUNK = (
+    os.environ.get("VLLM_BATCH_SHARD_PER_RANK_CHUNK", "0") == "1"
+)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -1090,6 +1100,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.sampler.add_request(req_idx, warmup_params)
         self.sampler.apply_staged_writes()
         self.sampler(logits, dummy_input_batch)
+        from vllm.v1.sample.ops import topp_fast_triton
+
+        if topp_fast_triton.supported(logits):
+            # Top-p-only pass: the tile-parallel top-p (batches over 64 rows)
+            # allocates a batch x vocab FP32 workspace on first use, which the
+            # profiled peak must include; it also compiles its kernels here.
+            topp_params = SamplingParams(temperature=1.0, top_p=0.9)
+            for req_idx in range(num_reqs):
+                self.sampler.add_request(req_idx, topp_params)
+            self.sampler.apply_staged_writes()
+            self.sampler(logits, dummy_input_batch)
+            topp_fast_triton.reset_workspace()
 
     @torch.inference_mode()
     def _dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:
@@ -1732,7 +1754,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for block_table in block_tables:
                 block_table[:, 0].copy_(state_slots)
         slot_mappings = block_table_provider.get_dummy_slot_mappings(
-            input_batch.num_tokens
+            input_batch.num_tokens_after_padding
         )
         return block_tables, slot_mappings
 
@@ -1744,7 +1766,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
         global_input_batch = input_batch
-        if self.batch_sharder is not None:
+        # Shard only steps with drafts within one verification chunk: their
+        # sampling is keyed per request (seed, position). Draft-less steps may
+        # use FlashInfer's fused sampler, whose draws depend on the row's batch
+        # position, and longer batches pick their algorithm per chunk.
+        max_chunk_logits = get_max_chunk_logits(self.vocab_size)
+        fits_chunk = input_batch.logits_indices.shape[0] <= max_chunk_logits
+        if (
+            not fits_chunk
+            and _BATCH_SHARD_PER_RANK_CHUNK
+            and self.batch_sharder is not None
+        ):
+            # Each TP rank samples its share of the requests (BatchSharder's
+            # buffers hold max_num_reqs x decode_query_len rows), so one
+            # verification chunk per rank suffices: large verify batches keep
+            # the sharded path instead of sampling every row on every rank.
+            tp = self.vllm_config.parallel_config.tensor_parallel_size
+            per_rank = -(-input_batch.num_reqs // tp) * self.decode_query_len
+            fits_chunk = per_rank <= max_chunk_logits
+        if (
+            self.batch_sharder is not None
+            and input_batch.num_draft_tokens > 0
+            and fits_chunk
+        ):
             # Shard the inputs along the batch dimension to sample in parallel
             # across TP ranks.
             input_batch, sorted_logits_indices, grammar_output, shard_metadata = (
@@ -1780,12 +1824,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 grammar_output.grammar_bitmask,
             )
 
+        # Sharded: pick the top-p algorithm by the whole batch's row count, so
+        # every row is masked as without sharding. Set on every step, so a value
+        # left by a step whose sampling raised is never reused.
+        set_topp_dispatch_rows(
+            int(global_input_batch.logits_indices.shape[0])
+            if shard_metadata is not None
+            else None
+        )
         sampler_output: SamplerOutput | None
         if input_batch.num_reqs == 0:
             # This rank owns no requests this step. It contributes an
             # all-padding block to the gather below.
             sampler_output = None
-        elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
+        # Rejection sampling iff the whole batch has drafts (a rank may own only
+        # draft-less rows).
+        elif global_input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)
         else:
@@ -1798,6 +1852,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
             )
+        set_topp_dispatch_rows(None)
 
         if shard_metadata is not None:
             # Gather the sharded sampler outputs from the TP ranks into a single
@@ -1993,14 +2048,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 cdiv(batch_desc.num_tokens, self.max_model_len),
             )
             dummy_num_reqs = min(needed_num_reqs, self.max_num_reqs)
+            dummy_num_tokens = batch_desc.num_tokens
+            if (
+                dp_sync_state is not None
+                and batch_desc.num_reqs is None
+                and batch_desc.num_tokens > num_toks
+                and (
+                    dp_sync_state.uniform_token_count is not None
+                    or dp_sync_state.max_query_len is not None
+                )
+            ):
+                # The ranks agreed on this batch's query lengths, and the
+                # drafter reuses that agreement. Spreading the padding of a
+                # token-keyed graph over the requests would break it, so keep
+                # the scheduled requests and pad outside them, as a real
+                # batch does.
+                dummy_num_reqs, dummy_num_tokens = num_reqs, num_toks
             input_batch = InputBatch.make_dummy(
                 dummy_num_reqs,
-                batch_desc.num_tokens,
+                dummy_num_tokens,
                 self.input_buffers,
                 max_query_len=batch_desc.max_query_len,
                 # Profiling and warmup must route the dummy tokens to experts
                 # so MoE memory is measured and MoE kernels are exercised.
                 is_padding=not is_profile,
+                num_tokens_after_padding=batch_desc.num_tokens,
             )
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.

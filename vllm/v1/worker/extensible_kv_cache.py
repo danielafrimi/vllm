@@ -4,6 +4,7 @@
 
 import copy
 import gc
+import os
 from bisect import bisect_right
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -69,6 +70,15 @@ KV_CACHE_MARGIN_FRACTION = 0.75
 # which scales with the transient where these do not: serving grew them by at
 # most 0.17 GiB on MI355 and not at all on GB200.
 KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 29
+# NM4: torch's cap is (reserved at sizing) + (all memory still free after the
+# cache is extended) - this reserve, and the caching allocator keeps freed
+# blocks until it reaches the cap, so a long run's device peak sits at
+# total - reserve whatever gpu_memory_utilization is. A larger reserve bounds
+# that peak lower and keeps that much free for allocations outside torch.
+# Unset: upstream's value.
+_NM4_NON_TORCH_RESERVE_MIB = os.environ.get("VLLM_NM4_NON_TORCH_RESERVE_MIB", "")
+if _NM4_NON_TORCH_RESERVE_MIB:
+    KV_CACHE_NON_TORCH_RESERVE_BYTES = int(_NM4_NON_TORCH_RESERVE_MIB) << 20
 # Share of the headroom warmup leaves uncommitted, on top of the profiled
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
@@ -697,6 +707,13 @@ def measure_kv_cache_blocks(
     )
     torch_memory_limit = torch.accelerator.memory_reserved(device) + max(left_free, 0)
     kv_cache.set_torch_memory_limit(torch_memory_limit)
+    if _NM4_NON_TORCH_RESERVE_MIB:
+        logger.info(
+            "NM4 non-torch reserve: %d MiB (VLLM_NM4_NON_TORCH_RESERVE_MIB); "
+            "torch may grow %d MiB past its reservation at sizing",
+            KV_CACHE_NON_TORCH_RESERVE_BYTES >> 20,
+            max(left_free, 0) >> 20,
+        )
     logger.info(
         "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "
         "%s GiB kept for transient activations (%s GiB allocated at peak, "

@@ -139,8 +139,15 @@ class InputBatch:
         input_buffers: InputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+        num_tokens_after_padding: int | None = None,
     ) -> "InputBatch":
+        """`num_tokens` are split over the requests. With `num_tokens_after_padding`,
+        the tokens past `num_tokens` are padding outside every request, as in a
+        real batch padded to a token-keyed (PIECEWISE) graph."""
         assert 0 < num_reqs <= num_tokens
+        if num_tokens_after_padding is None:
+            num_tokens_after_padding = num_tokens
+        assert num_tokens_after_padding >= num_tokens
         device = input_buffers.device
 
         req_ids = [f"req_{i}_{random_uuid()}" for i in range(num_reqs)]
@@ -179,11 +186,11 @@ class InputBatch:
         input_buffers.query_start_loc[num_reqs + 1 :] = num_tokens
         query_start_loc = input_buffers.query_start_loc[: num_reqs + 1]
 
-        input_ids = input_buffers.input_ids[:num_tokens].zero_()
-        positions = input_buffers.positions[:num_tokens].zero_()
+        input_ids = input_buffers.input_ids[:num_tokens_after_padding].zero_()
+        positions = input_buffers.positions[:num_tokens_after_padding].zero_()
 
-        input_buffers.is_padding[:num_tokens].fill_(is_padding)
-        is_padding = input_buffers.is_padding[:num_tokens]
+        input_buffers.is_padding[:num_tokens_after_padding].fill_(is_padding)
+        is_padding = input_buffers.is_padding[:num_tokens_after_padding]
 
         logits_indices = query_start_loc[1:] - 1
         cu_num_logits = torch.arange(num_reqs + 1, device=device, dtype=torch.int32)
@@ -201,7 +208,7 @@ class InputBatch:
             expanded_local_pos=expanded_local_pos,
             num_scheduled_tokens=num_scheduled_tokens,
             num_tokens=num_tokens,
-            num_tokens_after_padding=num_tokens,
+            num_tokens_after_padding=num_tokens_after_padding,
             num_draft_tokens=0,
             num_draft_tokens_per_req=None,
             query_start_loc=query_start_loc,

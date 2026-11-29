@@ -15,8 +15,10 @@ from vllm.model_executor.layers.mamba.abstract import (
     get_mamba_num_speculative_blocks,
 )
 from vllm.model_executor.layers.mamba.checkpoint import (
+    GDP_FORCE_SPLIT,
     MambaPrefillCheckpointBuilder,
     MambaPrefillCheckpointMetadata,
+    forced_prefill_checkpoint,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     get_replayssm_align_block_size,
@@ -652,6 +654,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             if spec_sequence_masks_cpu is not None:
                 request_rows = (~spec_sequence_masks_cpu).nonzero().flatten().tolist()
             checkpoint = self.checkpoint_builder.build(m, request_rows)
+            if checkpoint is None and GDP_FORCE_SPLIT:
+                checkpoint = forced_prefill_checkpoint(m, request_rows, GDP_FORCE_SPLIT)
             if checkpoint is not None and self.gdn_prefill_backend == "aiter_flydsl":
                 # FlyDSL cannot store checkpoints, so this step runs the
                 # Triton/FLA prefill, which needs FLA's chunk metadata.

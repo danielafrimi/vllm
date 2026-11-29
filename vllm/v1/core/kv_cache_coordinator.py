@@ -3,6 +3,8 @@
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
+import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -24,6 +26,8 @@ from vllm.v1.kv_cache_interface import (
     prefix_lookup_groups,
 )
 from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 def _validate_prefix_cache_retention_interval(
@@ -131,6 +135,31 @@ class KVCacheCoordinator(ABC):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        # Order in which a finished request's groups return their blocks to
+        # the pool. With VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT (port of
+        # vllm-project/vllm#61282), attention groups go first and Mamba groups
+        # last: a Mamba group's reusable state is a single block, and evicting
+        # it voids the hybrid hit of every attention block of that prefix.
+        self._hold_prompt_checkpoint = any(
+            isinstance(manager, MambaManager) and manager.hold_prompt_checkpoint
+            for manager in self.single_type_managers
+        )
+        self._free_order = self.single_type_managers
+        if self._hold_prompt_checkpoint:
+            self._free_order = tuple(
+                sorted(
+                    self.single_type_managers,
+                    key=lambda manager: isinstance(manager, MambaManager),
+                )
+            )
+            logger.info(
+                "VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT: Mamba prompt-boundary states "
+                "are held until their request is freed; group free order %s.",
+                [
+                    f"{manager.kv_cache_group_id}:{type(manager).__name__}"
+                    for manager in self._free_order
+                ],
+            )
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
@@ -359,13 +388,14 @@ class KVCacheCoordinator(ABC):
         return all([pool.reset_prefix_cache() for pool in pools])
 
     def free(self, request: Request) -> None:
-        """Free the blocks for the request.
+        """Free the blocks for the request, one group at a time in
+        `_free_order`.
 
         Args:
             request: The request.
 
         """
-        for manager in self.single_type_managers:
+        for manager in self._free_order:
             manager.cache_blocks_on_free(request)
             manager.free(request.request_id)
 
@@ -380,11 +410,19 @@ class KVCacheCoordinator(ABC):
             request: The request.
 
         Returns:
-            The request's blocks in allocation order.
+            Each group's blocks in allocation order. With
+            VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT, groups come in reverse
+            `_free_order`, so freeing the list in reverse releases them in the
+            same order as `free`.
 
         """
         blocks: list[KVCacheBlock] = []
-        for manager in self.single_type_managers:
+        managers = (
+            reversed(self._free_order)
+            if self._hold_prompt_checkpoint
+            else self.single_type_managers
+        )
+        for manager in managers:
             manager.cache_blocks_on_free(request)
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks

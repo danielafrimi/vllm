@@ -1003,6 +1003,8 @@ class NemotronShortcutMultiModalProjector(Mistral3MultiModalProjector):
 class NemotronShortcutForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, IsHybrid, SdsaKVCacheGrouping
 ):
+    # See NemotronShortcutForCausalLM.single_pass_prefill_checkpoint.
+    single_pass_prefill_checkpoint = True
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -1113,6 +1115,9 @@ class NemotronShortcutForConditionalGeneration(
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.language_model.compute_logits_local(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # The loader hands the language model its weights in runs, so check the

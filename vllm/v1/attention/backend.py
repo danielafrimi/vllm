@@ -464,6 +464,13 @@ class CommonAttentionMetadata:
     (num_computed_tokens < num_prompt_tokens). Used by some backends to
     distinguish actual decodes from short extends."""
 
+    prefill_lens_cpu: torch.Tensor | None = None
+    """(batch_size,) CPU number of tokens each request prefills in total (the
+    prompt, or the prompt plus replayed output after a resume). Set only by
+    the V2 Mamba hybrid runner for models that set
+    ``single_pass_prefill_checkpoint``, so prefill checkpoints can be limited
+    to the chunk that reaches the prefill end; None otherwise."""
+
     seq_lens_cpu_upper_bound: torch.Tensor | None = None
     """(batch_size,) CPU upper bound on seq_lens. Precise for prefill rows
     and for all rows outside async spec decode; optimistic for async-spec
@@ -556,6 +563,7 @@ class CommonAttentionMetadata:
             ),
             seq_lens_cpu_upper_bound=maybe_slice_reqs(self.seq_lens_cpu_upper_bound),
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
+            prefill_lens_cpu=maybe_slice_reqs(self.prefill_lens_cpu),
             req_idx=maybe_slice_reqs(self.req_idx),
             rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
         )

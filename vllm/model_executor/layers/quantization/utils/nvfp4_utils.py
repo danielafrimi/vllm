@@ -123,9 +123,15 @@ def pad_nvfp4_activation_for_cutlass(
 def slice_nvfp4_output(
     out: torch.Tensor,
     output_size: int,
+    view: bool = False,
 ) -> torch.Tensor:
-    """Slice the output tensor to remove padding in N dimension if weight was padded."""
+    """Slice the output tensor to remove padding in N dimension if weight was padded.
+
+    ``view=True`` returns the strided view instead of a contiguous copy, for
+    layers whose consumer reads strided rows (``layer._nvfp4_slice_view``)."""
     if out.shape[-1] != output_size:
+        if view:
+            return out[..., :output_size]
         return out[..., :output_size].contiguous()
     return out
 

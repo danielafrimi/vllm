@@ -113,6 +113,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 register_nccl_symmetric_ops(self.pynccl_comm)
 
         self.ca_comm: CustomAllreduce | None = None
+        # fast TP AG: exact Lamport all-gathers (fast_all_gather.py); None = off.
+        self.fast_ag = None
         self.qr_comm: QuickAllReduce | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
@@ -206,6 +208,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # On ROCm, 'use_custom_allreduce==True' means it must currently be
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
+
+        if (
+            self.world_size > 1
+            and config is not None
+            and config.parallel_config.enable_fast_tp_all_gather
+        ):
+            if self.ca_comm is None:
+                logger.warning(
+                    "--enable-fast-tp-all-gather needs the custom all-reduce, "
+                    "which is not available: using the default all-gather"
+                )
+            else:
+                from vllm.distributed.device_communicators import fast_all_gather
+
+                self.fast_ag = fast_all_gather.FastAllGather.create(
+                    self.ca_comm, self.cpu_group
+                )
 
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
@@ -491,6 +510,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
         if dim < 0:
             dim += input_.dim()
+        fast_ag = getattr(self, "fast_ag", None)
+        if fast_ag is not None:
+            out = fast_ag.gather(input_, dim, self.pynccl_comm)
+            if out is not None:
+                return out
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
@@ -865,6 +889,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None
+        self.fast_ag = None
         if self.ca_comm is not None:
             self.ca_comm = None
         if self.aiter_ar_comm is not None:

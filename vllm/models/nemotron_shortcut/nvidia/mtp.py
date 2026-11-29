@@ -222,6 +222,10 @@ class NemotronShortcutMTP(
 
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
+    # compute_logits is LogitsProcessor(lm_head, h) with no scale or soft cap,
+    # so fast TP AG may take greedy draft tokens by vocab-parallel argmax.
+    vocab_parallel_draft_argmax = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         speculative_config = vllm_config.speculative_config

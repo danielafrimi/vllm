@@ -15,6 +15,7 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.distributed import get_tp_group
+from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -27,6 +28,15 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
 )
+from vllm.models.nemotron_shortcut.nvidia.sdsa import dcp_graphs
+from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
+    RADIX_BINS,
+    gather_prefill_pages,
+    get_sdsa_dcp_comm,
+    indexer_page_regions,
+    prefill_gather_buffers,
+    select_dcp,
+)
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import check_requirements
 from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (
     SDSA_CORE_SUFFIX,
@@ -35,6 +45,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     INDEXER_FORMATS,
+    PAGE,
     PANEL_ROWS,
     SdsaConfig,
     SdsaTiles,
@@ -60,6 +71,8 @@ from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 
 E4M3 = torch.float8_e4m3fn
+# DCP's Top-K shapes compiled in this process (SdsaAttention.select).
+_DCP_TOP_K_COMPILED: set[tuple] = set()
 
 
 class SdsaIndexerCache(DeepseekV32IndexerCache):
@@ -219,6 +232,24 @@ class SdsaAttention(nn.Module):
              round_up(self.max_model_len, 4)),
             torch.float32,
         )  # fmt: skip
+        # DCP (sdsa/dcp.py): every rank scores every row over its keys, as the
+        # core impl decides (AttentionImplBase).
+        self.dcp_world, self.dcp_rank = get_dcp_world_size_and_rank(
+            vllm_config.parallel_config.decode_context_parallel_size > 1
+        )
+        if self.dcp_world > 1:
+            from vllm.v1.attention.ops.dcp import get_dcp_workspace_max_num_tokens
+
+            self.decode_scores = (
+                (scheduler.max_num_seqs * self.decode_rows,
+                 round_up(cdiv(self.max_model_len, self.dcp_world), 4)),
+                torch.float32,
+            )  # fmt: skip
+            self.dcp_comm_args = (
+                get_dcp_workspace_max_num_tokens(vllm_config),
+                num_heads,
+                SDSA_CORE_HEAD_SIZE,
+            )
         self.layer_name = f"{prefix}{SDSA_INDEXER_SUFFIX}"
         context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in context:
@@ -329,7 +360,25 @@ class SdsaAttention(nn.Module):
             zero_init=True,
         )
         attn_metadata = get_forward_context().attn_metadata
-        if attn_metadata is None:
+        gather_buffer = None
+        if self.dcp_world > 1:  # the prefill gather's (counted when profiling)
+            from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
+                DCP_GATHER_PAGE_BYTES,
+            )
+
+            gather_buffer = prefill_gather_buffers(
+                DCP_GATHER_PAGE_BYTES, self.dcp_world, query.device
+            )
+        if attn_metadata is None and self.dcp_world > 1:
+            # DCP: every row its own Top-K length (once per process).
+            scores, top = self._dcp_scratch()[:2]
+            key = (scores.shape, top.shape)
+            if key not in _DCP_TOP_K_COMPILED:
+                lengths = self.decode_requests.new_zeros(len(scores))
+                for count in range(1, len(scores) + 1):
+                    _top_k(scores[:count], lengths[:count], top[:count], topk_workspace)
+                _DCP_TOP_K_COMPILED.add(key)
+        elif attn_metadata is None:
             # The decode Top-K for every decode row count, compiled now (see
             # reserve): one row per request, and 1 + k.
             (rows, _), _ = self.decode_scores
@@ -341,6 +390,7 @@ class SdsaAttention(nn.Module):
                     lengths = self.decode_requests.new_zeros(count)
                     out = top[: count * rows]
                     _top_k(scores[: len(out)], lengths, out, topk_workspace, rows)
+        if attn_metadata is None:
             reserve(
                 len(self.decode_requests),
                 len(self.valid_counts),
@@ -369,7 +419,10 @@ class SdsaAttention(nn.Module):
         query_slots = metadata.query_slots  # the query tokens' rows
         query = query[: len(query_slots)]
         num_query_rows = num_decode_rows
-        if prefill is not None:
+        if metadata.dcp_rounds is not None:  # DCP: each gather round's tiles
+            rounds = metadata.dcp_rounds
+            num_query_rows += sum(len(plan.query_rows) for plan, *_ in rounds)
+        elif prefill is not None:
             num_query_rows += len(prefill.query_rows)
         # Prefill tiles' padding rows hold no query; zeroed, their scores are 0.
         new_rows = key.new_empty if prefill is None else key.new_zeros
@@ -400,6 +453,75 @@ class SdsaAttention(nn.Module):
                 query_scales=query_scales,
             )
 
+        if self.dcp_world > 1:
+            assert metadata.dcp_row_lens is not None
+            assert metadata.dcp_group_requests is not None
+            assert metadata.dense_lens is not None
+            scores, local_top, keys, hist, state = self._dcp_scratch()
+            comm = get_sdsa_dcp_comm(*self.dcp_comm_args, query.device)
+            if prefill is not None:
+                # TP's prefill selection, per gather round, over its requests'
+                # keys gathered into TP's paging (dcp.py); its unions and their
+                # sizes after the decode rows' and the earlier rounds'.
+                assert metadata.dcp_rounds and gather_buffer is not None
+                _, key_bytes, scale_bytes = INDEXER_FORMATS[
+                    self.sdsa_config.indexer_dtype
+                ]
+                page_bytes = PAGE * (key_bytes + scale_bytes)
+                pages = self.indexer_cache.kv_cache.view(torch.uint8)
+                pages = pages.view(-1, page_bytes)
+                regions = indexer_page_regions(key_bytes, scale_bytes, PAGE)
+                row = num_decode_rows
+                for plan, gather, token_start in metadata.dcp_rounds:
+                    gathered = gather_prefill_pages(
+                        comm.group, pages, gather, gather_buffer, regions
+                    )
+                    plan_keys, plan_scales = indexer_pages(
+                        gathered, self.sdsa_config.indexer_dtype
+                    )
+                    rows = slice(row, row + len(plan.query_rows))
+                    first = num_decode_rows + token_start
+                    plan.run(
+                        packed_query[rows],
+                        _rows(query_scales, rows),
+                        plan_keys,
+                        plan_scales,
+                        out=self.topk_indices[first:],
+                        valid_counts=self.valid_counts[first:],
+                        mask=self.mask,
+                        topk_workspace=topk_workspace,
+                    )
+                    row = rows.stop
+            if num_decode_rows == 0:
+                return
+            # Kept local positions to the Top-K rows, their counts to the
+            # valid counts: the core reads both.
+            select_kw = dict(
+                comm=comm,
+                packed_query=packed_query,
+                query_scales=query_scales,
+                key_cache=key_cache,
+                key_scales=key_scales,
+                block_table=block_table,
+                group_lengths=metadata.dense_lens,
+                group_requests=metadata.dcp_group_requests,
+                rows_per_group=rows_per_decode,
+                row_lengths=metadata.dcp_row_lens,
+                scores=scores,
+                local_top=local_top,
+                keys=keys,
+                hist=hist,
+                state=state,
+                out=self.topk_indices[:num_decode_rows],
+                counts=self.valid_counts[:num_decode_rows],
+                topk_workspace=topk_workspace,
+            )
+            if prefill is not None and dcp_graphs.enabled():
+                # A mixed step: the decode rows as a graph (sdsa/dcp_graphs.py).
+                dcp_graphs.select_decode_rows(select_dcp, self.layer_name, select_kw)
+            else:
+                select_dcp(**select_kw)
+            return
         if num_decodes:
             # Decode request i owns rows i * n .. i * n + n - 1 (n = 1 + k). The
             # indexer has one head, so the TP ranks split its requests instead
@@ -454,6 +576,20 @@ class SdsaAttention(nn.Module):
                 mask=self.mask,
                 topk_workspace=topk_workspace,
             )
+
+    def _dcp_scratch(self) -> list[torch.Tensor]:
+        """DCP's selection scratch (sdsa/dcp.py select_dcp): the rows' local
+        scores, local Top-K, its order keys, a radix round's histograms and
+        the rows' radix state."""
+        (rows, _), _ = self.decode_scores
+        top_k = self.sdsa_config.top_k
+        return current_workspace_manager().get_simultaneous(
+            self.decode_scores,
+            ((rows, top_k), torch.int32),
+            ((rows, top_k), torch.int32),
+            ((rows, RADIX_BINS), torch.float16),
+            ((rows, 2), torch.int32),
+        )
 
     def _fused_decode(
         self,

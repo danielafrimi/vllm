@@ -1083,6 +1083,20 @@ if has_flashinfer():
     ) -> torch.Tensor:
         from flashinfer import mm_fp4 as flashinfer_mm_fp4_
 
+        if (
+            backend == "cute-dsl"
+            and use_nvfp4
+            and block_size == 16
+            and not use_8x4_sf_layout
+            and envs.VLLM_NM4_FP4_TACTICS
+        ):
+            from vllm.model_executor.kernels.linear.nvfp4.nm4_fp4_tactics import (
+                maybe_mm_fp4_table,
+            )
+
+            out = maybe_mm_fp4_table(A, B, A_scale, B_scale, g_scale, dtype)
+            if out is not None:
+                return out
         return flashinfer_mm_fp4_(
             A,
             B,

@@ -1813,6 +1813,12 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
         assert len(self.core_engines) > 1
         self._prepared_elastic_ep: tuple[int, int] | None = None
+        if envs.VLLM_DP_SESSION_AFFINITY and client_index == 0:
+            logger.warning(
+                "VLLM_DP_SESSION_AFFINITY is implemented by the Rust frontend "
+                "only (VLLM_USE_RUST_FRONTEND=1); the Python frontend routes "
+                "DP requests by load as usual."
+            )
 
         self.eng_start_index = (
             len(self.core_engines) * self.client_index

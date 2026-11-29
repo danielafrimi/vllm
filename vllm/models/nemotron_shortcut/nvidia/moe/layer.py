@@ -17,7 +17,11 @@ from torch import nn
 import vllm.envs as envs
 from vllm import ir
 from vllm.config.parallel import ParallelConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
+from vllm.model_executor.layers.fused_moe.router.fused_logit_bias_topk import (
+    fused_logit_bias_topk,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -35,6 +39,8 @@ from vllm.models.nemotron_shortcut.nvidia.moe.runner import (
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
+logger = init_logger(__name__)
+
 
 class NemotronShortcutMoEOutput(nn.Module):
     """The routed output transform: RMSNorm, then the latent up-projection."""
@@ -46,11 +52,21 @@ class NemotronShortcutMoEOutput(nn.Module):
         # Not the projection's weight dtype: a quantized (e.g. MXFP8)
         # projection's weight dtype is not an activation dtype.
         self.activation_dtype = torch.get_default_dtype()
+        # VLLM_NM4_RQ=fc2_q8 (resid_quant.prepare): the norm and the
+        # projection's static FP8 input quant run as one kernel.
+        self.norm_quant_fp8 = False
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # The runner reduces the FP32 latent partials before this nonlinear
         # transform; round them once, here.
         hidden_states = hidden_states.to(self.activation_dtype)
+        if self.norm_quant_fp8 and not torch.compiler.is_compiling():
+            from vllm.models.nemotron_shortcut.nvidia import resid_quant
+
+            if resid_quant.fc2_q8_input_ok(self.norm, hidden_states):
+                return resid_quant.fc2_norm_quant_project(
+                    self.norm, self.projection, hidden_states
+                )
         # Inside the opaque staged-MoE op inductor can't fuse the native norm.
         with ir.ops.rms_norm.set_priority(["vllm_c", "native"]):
             hidden_states = self.norm(hidden_states)
@@ -77,6 +93,9 @@ class NemotronShortcutMoE(nn.Module):
         super().__init__()
         self.routed_scaling_factor = config.routed_scaling_factor
         self.top_k = config.num_experts_per_tok
+        # VLLM_NM4_FUSED_TOPK: route_logit_space as one kernel (bitwise equal;
+        # the batch-invariant mode's sorted ids keep the torch chain).
+        self.fused_topk = envs.VLLM_NM4_FUSED_TOPK and not envs.VLLM_BATCH_INVARIANT
         self.n_routed_experts = config.n_routed_experts
         self.gate = GateLinear(
             config.hidden_size,
@@ -163,6 +182,24 @@ class NemotronShortcutMoE(nn.Module):
         renormalize: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select `topk(logits + bias)`; weight by the unbiased sigmoid scores."""
+        if self.fused_topk:
+            logger.info_once(
+                "Nemotron Shortcut MoE: fused logit-space router top-k "
+                "(VLLM_NM4_FUSED_TOPK)"
+            )
+            # The chain below in one kernel: the same ids in the same order
+            # (torch.topk(sorted=False)'s), bitwise equal weights, int32 ids
+            # (the router's cast of them is then a no-op).
+            return fused_logit_bias_topk(
+                gating_output.float(),
+                self.gate.e_score_correction_bias,
+                topk,
+                sigmoid_weights=True,
+                renormalize=renormalize,
+                sorted_ids=False,
+                routed_scaling_factor=self.routed_scaling_factor,
+                indices_dtype=torch.int32,
+            )
         logits = gating_output.float()
         topk_ids = torch.topk(
             logits + self.gate.e_score_correction_bias,
@@ -177,9 +214,15 @@ class NemotronShortcutMoE(nn.Module):
             )
         return topk_weights * self.routed_scaling_factor, topk_ids
 
-    def begin_staged(self, routed_hidden_states: torch.Tensor) -> StagedDispatch:
+    def begin_staged(
+        self,
+        routed_hidden_states: torch.Tensor,
+        fc1_input_fp8: torch.Tensor | None = None,
+    ) -> StagedDispatch:
+        """`fc1_input_fp8`: the routed input already quantized for the latent
+        fc1's static FP8 input (VLLM_NM4_RQ=fc1_q8), else the fc1 quantizes it."""
         logits, _ = self.gate(routed_hidden_states)
-        return self.experts.begin_staged(routed_hidden_states, logits)
+        return self.experts.begin_staged(routed_hidden_states, logits, fc1_input_fp8)
 
     def receive_staged(
         self, dispatch: StagedDispatch, projections: Sequence[torch.Tensor]
@@ -192,14 +235,55 @@ class NemotronShortcutMoE(nn.Module):
         return self.experts.run_staged_experts(dispatch, current_path_output)
 
     def finish_staged(
-        self, combine: torch.Tensor, shared_hidden_states: torch.Tensor
+        self,
+        combine: torch.Tensor,
+        shared_hidden_states: torch.Tensor,
+        output_template: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """`output_template` gives the output's shape and dtype when the shared
+        input is a pre-quantized activation (VLLM_NM4_RQ=resid_q)."""
         shared = (
             self.shared_experts(shared_hidden_states)
             if self.shared_experts is not None
             else None
         )
-        return self.experts.finish_staged(combine, shared_hidden_states, shared)
+        if output_template is None:
+            output_template = shared_hidden_states
+        return self.experts.finish_staged(combine, output_template, shared)
+
+    def finish_staged_split(
+        self,
+        combine: torch.Tensor,
+        shared_hidden_states: torch.Tensor,
+        output_template: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`finish_staged` without the final shared + routed add
+        (VLLM_NM4_RQ=moe_add): returns (shared output, routed output), whose
+        bf16 sum is the MoE output."""
+        assert self.shared_experts is not None
+        shared = self.shared_experts(shared_hidden_states)
+        return self.experts.finish_staged_split(combine, output_template, shared)
+
+    def begin_staged_routed(
+        self,
+        latent: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> StagedDispatch:
+        """VLLM_NM4_SP: the routing was computed by nm4_sp_boundary (sp_resid.py)."""
+        return self.experts.begin_staged_routed(latent, topk_weights, topk_ids)
+
+    def finish_staged_partials(
+        self,
+        combine: torch.Tensor,
+        shared_hidden_states: torch.Tensor,
+        latent_template: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """VLLM_NM4_SP: the shared experts' partial and the routed latent partial,
+        both unreduced (nm4_sp_boundary reduces and transforms them)."""
+        assert self.shared_experts is not None
+        shared = self.shared_experts(shared_hidden_states)
+        return shared, self.experts.finish_staged_latent(combine, latent_template)
 
     def forward(
         self,

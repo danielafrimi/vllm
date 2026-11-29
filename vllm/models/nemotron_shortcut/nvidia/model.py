@@ -56,7 +56,11 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from . import resid_fast as _resid_fast
+from . import resid_quant as _resid_quant
+from . import sp_resid as _sp_resid
 from .gdp import NemotronShortcutGDPMixer, gdp_state_dtype, gdp_state_shape
+from .mixed_fast import maybe_install_triton_fast_launch
 from .mlp import NemotronShortcutMLP
 from .moe import NemotronShortcutMoE
 from .sdsa import (
@@ -68,6 +72,11 @@ from .sdsa import (
 )
 
 logger = init_logger(__name__)
+
+# fused residual: fused wide-residual boundary kernels (resid_fast.py).
+# Read at import: it selects NemotronShortcutTextModel.forward, hence the
+# compile-cache key.
+_RESID_FAST = _resid_fast.resid_fast_enabled()
 
 
 class NemotronShortcutAttention(nn.Module):
@@ -692,6 +701,44 @@ class NemotronShortcutTextModel(nn.Module):
         self._make_empty_streams = make_empty_intermediate_tensors_factory(
             ["hidden_states"], config.hidden_size * config.wide_residual_num_streams
         )
+        self.resid_fast = False
+        if _RESID_FAST:
+            why_not = _resid_fast.model_supported(self, vllm_config)
+            if why_not is None:
+                _resid_fast.register_ops()
+                self.resid_fast = True
+                logger.info_once(
+                    "fused residual: fused wide-residual kernels enabled",
+                    scope="global",
+                )
+                if _resid_fast.SMALLT:
+                    logger.info_once(
+                        "small-T residual: small-T resid kernel for T <= %d (PDL %s)",
+                        _resid_fast.SMALLT_MAX,
+                        "T <= %d"  # noqa: UP031
+                        % min(_resid_fast.SMALLT_PDL_MAX, _resid_fast.SMALLT_MAX)
+                        if _resid_fast.SMALLT_PDL
+                        else "off",
+                        scope="global",
+                    )
+            else:
+                logger.warning_once("fused residual ignored: %s", why_not)
+        # VLLM_NM4_RQ: residual / norm / quant folds (resid_quant.py).
+        self.resid_quant = False
+        if _resid_quant.RQ:
+            if self.resid_fast:
+                _resid_quant.prepare(self, vllm_config)
+                self.resid_quant = _resid_quant.backbone_enabled()
+            logger.info_once(
+                "residual/quant folds (VLLM_NM4_RQ): %s%s",
+                ",".join(sorted(_resid_quant.RQ)),
+                "" if self.resid_fast else " (fused residual off: backbone folds off)",
+                scope="global",
+            )
+        # VLLM_NM4_SP: sequence-parallel block boundaries in mixed steps (sp_resid.py).
+        self.sp_resid = False
+        if _sp_resid.enabled():
+            self.sp_resid = self.resid_quant and _sp_resid.prepare(self, vllm_config)
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
@@ -731,8 +778,36 @@ class NemotronShortcutTextModel(nn.Module):
         hidden_states = self.residual_readout(streams).to(self.norm.weight.dtype)
         return self.norm(hidden_states)
 
+    if _RESID_FAST:
+        _forward_default = forward
+
+        # A distinct forward (own co_firstlineno) so the AOT compile-cache key of
+        # the fused path never collides with the default one.
+        def forward(  # noqa: F811
+            self,
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            intermediate_tensors: IntermediateTensors | None = None,
+            inputs_embeds: torch.Tensor | None = None,
+        ) -> torch.Tensor | IntermediateTensors:
+            if not self.resid_fast:
+                return self._forward_default(
+                    input_ids, positions, intermediate_tensors, inputs_embeds
+                )
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_tokens(input_ids)
+            streams = inputs_embeds.repeat(1, self.config.wide_residual_num_streams)
+            if self.sp_resid:
+                return _sp_resid.forward_backbone(self, streams.float())
+            if self.resid_quant:
+                return _resid_quant.forward_backbone(self, streams.float())
+            return _resid_fast.forward_backbone(self, streams.float())
+
 
 class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGrouping):
+    # The GDP layers export the prefix-cache prefill checkpoint from inside the
+    # prompt's final chunk (MambaHybridModelState passes prefill lengths).
+    single_pass_prefill_checkpoint = True
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.mtp.": None,  # consumed by NemotronShortcutMTP
@@ -755,6 +830,7 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        maybe_install_triton_fast_launch()
         config = vllm_config.model_config.hf_text_config
         self.quant_config = vllm_config.quant_config
         self.config = config
@@ -794,6 +870,10 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # This rank's vocab shard; used only with --enable-batch-sharded-sampling.
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
     @classmethod
     def get_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
@@ -825,9 +905,14 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        return load_nemotron_shortcut_weights(
+        loaded = load_nemotron_shortcut_weights(
             self,
             weights,
             self.hf_to_vllm_mapper,
             check_indexer=self.check_sdsa_indexer_on_load,
         )
+        # New weights (also on a reload or weight sync): drop the per-layer
+        # values derived from them (the GDP prefill's -exp(A_log)).
+        for module in self.modules():
+            module.__dict__.pop("_snv_neg_exp_a", None)
+        return loaded

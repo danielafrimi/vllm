@@ -300,6 +300,11 @@ class ParallelConfig:
     """
     enable_expert_parallel: bool = False
     """Use expert parallelism instead of tensor parallelism for MoE layers."""
+    enable_fast_tp_all_gather: bool = False
+    """Exact faster TP all-gathers: small gathers use the custom all-reduce's
+    Lamport one-shot buffers instead of NCCL, and draft heads that opt in
+    (``vocab_parallel_draft_argmax``) take greedy draft tokens by a
+    vocab-parallel argmax. Needs the custom all-reduce; off by default."""
     enable_batch_sharded_sampling: bool | None = None
     """Use sharded sampling across tensor parallel ranks. Each rank samples
     a slice of the batch instead of every rank sampling all of it. Currently

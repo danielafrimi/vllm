@@ -110,7 +110,9 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
             layer.weight_scale,
             layer.weight_global_scale,
         )
-        out = slice_nvfp4_output(out, output_size)
+        out = slice_nvfp4_output(
+            out, output_size, getattr(layer, "_nvfp4_slice_view", False)
+        )
         if bias is not None:
             out = out + bias
         return out.view(*output_shape)
@@ -165,7 +167,9 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
             backend="cute-dsl",
         )
 
-        out = slice_nvfp4_output(out, output_size)
+        out = slice_nvfp4_output(
+            out, output_size, getattr(layer, "_nvfp4_slice_view", False)
+        )
 
         if bias is not None:
             out = out + bias
@@ -228,7 +232,9 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
             backend="cutlass",
         )
 
-        out = slice_nvfp4_output(out, output_size)
+        out = slice_nvfp4_output(
+            out, output_size, getattr(layer, "_nvfp4_slice_view", False)
+        )
 
         if bias is not None:
             out = out + bias
@@ -303,7 +309,9 @@ class FlashInferTrtllmNvFp4LinearKernel(NvFp4LinearKernel):
             backend="trtllm",
         )
 
-        out = slice_nvfp4_output(out, output_size)
+        out = slice_nvfp4_output(
+            out, output_size, getattr(layer, "_nvfp4_slice_view", False)
+        )
 
         if bias is not None:
             out = out + bias
@@ -361,7 +369,9 @@ class FlashInferCudnnNvFp4LinearKernel(NvFp4LinearKernel):
             backend="cudnn",
         )
 
-        out = slice_nvfp4_output(out, output_size)
+        out = slice_nvfp4_output(
+            out, output_size, getattr(layer, "_nvfp4_slice_view", False)
+        )
 
         if bias is not None:
             out = out + bias
@@ -422,7 +432,9 @@ class FlashInferB12xNvFp4LinearKernel(NvFp4LinearKernel):
             backend="b12x",
         )
 
-        out = slice_nvfp4_output(out, output_size)
+        out = slice_nvfp4_output(
+            out, output_size, getattr(layer, "_nvfp4_slice_view", False)
+        )
 
         if bias is not None:
             out = out + bias

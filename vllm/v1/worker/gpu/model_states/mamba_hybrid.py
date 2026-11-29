@@ -31,12 +31,14 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 from vllm.v1.worker.mamba_utils import (
+    ALIGN_COMPACT,
     MambaSpecDecodeGPUContext,
     get_mamba_groups,
     preprocess_mamba_align_fused_kernel,
     validate_mamba_state_copy_funcs,
 )
 from vllm.v1.worker.replayssm_utils import initialize_replayssm_ring_trackers
+from vllm.v1.worker.step_log import ab_on
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -45,11 +47,16 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     is_prefilling: torch.Tensor
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
+    # Only for models with single_pass_prefill_checkpoint (see CommonAttentionMetadata).
+    prefill_lens_cpu: torch.Tensor | None = None
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
     ) -> dict[str, Any]:
-        return {"is_prefilling": self.is_prefilling[:num_reqs]}
+        kwargs: dict[str, Any] = {"is_prefilling": self.is_prefilling[:num_reqs]}
+        if self.prefill_lens_cpu is not None:
+            kwargs["prefill_lens_cpu"] = self.prefill_lens_cpu[:num_reqs]
+        return kwargs
 
     def get_extra_attn_kwargs(
         self, attn_metadata_builder: Any, num_reqs: int
@@ -96,6 +103,17 @@ class MambaHybridModelState(DefaultModelState):
         # running state_idx are kept GPU-resident.
         self.prefix_caching = self.cache_config.enable_prefix_caching
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
+        # Models whose layers export the prefix-cache prefill checkpoint from
+        # inside the final chunk (``single_pass_prefill_checkpoint``) get each
+        # row's prefill length, so prefill checkpoints stay in that chunk
+        # (MambaPrefillCheckpointBuilder). Not with microbatching: a request
+        # split across microbatches has a truncated seq_len in the first one, so
+        # the limit could drop a checkpoint the manager reserved.
+        self._pass_prefill_lens = (
+            self.prefix_caching
+            and getattr(model, "single_pass_prefill_checkpoint", False)
+            and not vllm_config.parallel_config.use_ubatching
+        )
         if self._use_replayssm_trackers:
             self._is_prefilling_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.bool, device=self.device
@@ -224,6 +242,7 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_col_gpu,
             self._mamba_src_off_gpu,
             input_batch.idx_mapping,
+            compact=ab_on("mamba_compact", ALIGN_COMPACT),
         )
 
     def prepare_attn(
@@ -316,10 +335,17 @@ class MambaHybridModelState(DefaultModelState):
                 for group_idx, builder in aligned_index_builders:
                     builder.mamba_aligned_state_indices = all_group_indices[group_idx]
 
+        prefill_lens_cpu = None
+        if self._pass_prefill_lens and not for_capture:
+            prefill_lens_cpu = torch.zeros(num_reqs, dtype=torch.int32, device="cpu")
+            prefill_lens_cpu[: input_batch.num_reqs] = torch.from_numpy(
+                input_batch.prefill_len_np[: input_batch.num_reqs]
+            )
         mamba_attn_metadata = MambaHybridAttnMetadata(
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            prefill_lens_cpu=prefill_lens_cpu,
         )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
@@ -418,6 +444,7 @@ class MambaHybridModelState(DefaultModelState):
                 self._mamba_state_idx_gpu,
                 num_computed_tokens,
                 idx_mapping,
+                compact=ab_on("mamba_compact", ALIGN_COMPACT),
             )
 
         self._publish_replayssm_trackers(

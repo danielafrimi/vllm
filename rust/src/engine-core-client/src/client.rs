@@ -28,6 +28,7 @@ use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
 
+mod dp_affinity;
 pub(crate) mod imp;
 mod output_channel;
 mod readiness;
@@ -790,12 +791,16 @@ impl EngineCoreClient {
         let stream_interval = (req.sampling_params.as_ref())
             .and_then(|params| params.stream_interval)
             .unwrap_or(NonZeroU32::MIN);
+        // DP session affinity (`VLLM_DP_SESSION_AFFINITY`): hash the prompt
+        // here, before the request registry's lock is taken.
+        let affinity_keys = self.inner.affinity_keys(&req);
         let (engine_id, rx) = self.inner.register_request(
             request_id.clone(),
             lora_name,
             data_parallel_rank,
             stream_interval,
             observer,
+            affinity_keys,
         )?;
 
         // Construct the output stream first before actually sending the request to the engine.

@@ -27,6 +27,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.platform_utils import num_compute_units
+from vllm.v1.sample.ops import topp_fast_triton as _topp_fast
 
 _TRITON_TABLE_CACHE: dict[tuple[torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
 _TRITON_BUFFER_CACHE: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
@@ -946,7 +947,7 @@ def _topk_topp(
     split_covers_ponly = (
         current_platform.is_cuda_alike()
         and topp_enabled
-        and batch_size <= _SPLIT_MAX_BATCH
+        and _dispatch_batch(batch_size) <= _SPLIT_MAX_BATCH
     )
     return (num_programs,), dict(
         K=k_ptr,
@@ -984,6 +985,24 @@ def _topk_topp(
 # ---------------------------------------------------------------------------
 
 _SPLIT_MAX_BATCH = 64
+
+# Batch-sharded sampling: each TP rank runs top-p on its share of the
+# rows. The algorithm choice (split pipeline at <= _SPLIT_MAX_BATCH rows, and
+# the split count) follows the row count of the whole batch, set here by the
+# model runner, so every row takes the same path as without sharding (each
+# path's per-row result does not depend on the other rows).
+_DISPATCH_ROWS: int | None = None
+
+
+def set_dispatch_rows(rows: int | None) -> None:
+    global _DISPATCH_ROWS
+    _DISPATCH_ROWS = rows
+
+
+def _dispatch_batch(batch_size: int) -> int:
+    return batch_size if _DISPATCH_ROWS is None else _DISPATCH_ROWS
+
+
 _SPLIT_MAX_SPLITS = 32  # power of two
 _SPLIT_FANOUT = 8
 _SPLIT_ROUNDS = 5
@@ -996,6 +1015,7 @@ _TRITON_SPLIT_CACHE: dict[torch.device, dict[str, torch.Tensor]] = {}
 
 
 def _topp_split_count(batch_size: int, vocab_size: int, num_sm: int) -> int:
+    batch_size = _dispatch_batch(batch_size)
     splits = 1
     while splits < _SPLIT_MAX_SPLITS and (
         splits * 2 * batch_size <= num_sm or splits * 2 * _SPLIT_MIN_SLICE <= vocab_size
@@ -1679,10 +1699,18 @@ def apply_top_k_top_p_triton(
     # covers only rows whose top-k is a no-op (k < vocab but <= k finite
     # logits, e.g. grammar masks), which the split pipeline skips.
     use_split = (
-        topp_enabled and batch_size <= _SPLIT_MAX_BATCH and logits.device.type == "cuda"
+        topp_enabled
+        and _dispatch_batch(batch_size) <= _SPLIT_MAX_BATCH
+        and logits.device.type == "cuda"
     )
     if use_split and not topk_enabled:
         _apply_topp_split(logits, None, p_ptr, mask_value, num_sm)
+        return logits
+
+    if topp_enabled and not topk_enabled and _topp_fast.supported(logits):
+        # The monolithic kernel's masked logits (bit-identical), computed by
+        # tile-parallel launches instead of one program per row.
+        _topp_fast.apply_top_p_monolithic(logits, p_ptr, mask_value)
         return logits
 
     NUM_PROGRAMS = min(num_sm, batch_size)
@@ -1730,4 +1758,5 @@ def reset_buffer_cache():
     _TRITON_BUFFER_CACHE.clear()
     _TRITON_TABLE_CACHE.clear()
     _TRITON_SPLIT_CACHE.clear()
+    _topp_fast.reset_workspace()
     torch.accelerator.empty_cache()

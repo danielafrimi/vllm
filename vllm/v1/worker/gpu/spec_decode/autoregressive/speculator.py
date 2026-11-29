@@ -283,7 +283,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_speculative_steps: int,
     ) -> None:
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
-            self._map_kernel_block_tables()
+            self._map_kernel_block_tables(batch_desc.num_reqs or num_reqs)
             assert self.decode_cudagraph_manager is not None
             self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return

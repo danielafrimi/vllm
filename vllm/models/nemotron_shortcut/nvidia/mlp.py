@@ -14,6 +14,8 @@ from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
+from . import resid_quant as _rq
+
 
 class NemotronShortcutClampedActivation(nn.Module):
     """Soft-clamps the pre-activation to `activation_clamp_value` before relu2."""
@@ -59,9 +61,20 @@ class NemotronShortcutMLP(nn.Module):
             prefix=f"{prefix}.down_proj",
         )
         self.act_fn = NemotronShortcutClampedActivation(config)
+        # VLLM_NM4_RQ=relu2_q: the activation and down_proj's NVFP4 input quant
+        # in one kernel (bit-identical; resid_quant.py).
+        self._rq_relu2 = _rq.enabled("relu2_q") and _rq.relu2_quant_ok(
+            self.act_fn, self.down_proj
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x, _ = self.up_proj(x)
-        x = self.act_fn(x)
+        if self._rq_relu2:
+            q, sf = torch.ops.vllm.nm4_rq_relu2_quant(
+                x, self.down_proj.input_global_scale_inv
+            )
+            x = _rq.quantized(q, sf)
+        else:
+            x = self.act_fn(x)
         x, _ = self.down_proj(x)
         return x
