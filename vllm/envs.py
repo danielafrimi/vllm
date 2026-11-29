@@ -176,6 +176,9 @@ if TYPE_CHECKING:
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
     VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT: bool = False
+    VLLM_MAMBA_PROTECT_RESUME_STATE: bool = False
+    VLLM_MAMBA_PROTECT_RESUME_RANKS: str = ""
+    VLLM_MAMBA_PROTECT_RESUME_ATTN: bool = False
     VLLM_MAMBA_ALIGN_ADMIT_SKIP: bool = False
     VLLM_NM4_RQ: str = ""
     VLLM_NM4_SP: int = 0
@@ -1587,6 +1590,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT": lambda: bool(
         int(os.getenv("VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT", "0"))
     ),
+    # With VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT: when a request's hold moves from
+    # the state it resumed from to its own prompt boundary, keep the released
+    # resume state out of LRU eviction (second chance in the block pool) until
+    # the request is freed. A next turn that diverges inside the last
+    # prefix-match unit then resumes there instead of far back. The block stays
+    # free and allocatable. Scheduler-side only.
+    "VLLM_MAMBA_PROTECT_RESUME_STATE": lambda: bool(
+        int(os.getenv("VLLM_MAMBA_PROTECT_RESUME_STATE", "0"))
+    ),
+    # In-run A/B: comma-separated DP ranks that apply
+    # VLLM_MAMBA_PROTECT_RESUME_STATE ("" = all ranks).
+    "VLLM_MAMBA_PROTECT_RESUME_RANKS": lambda: os.getenv(
+        "VLLM_MAMBA_PROTECT_RESUME_RANKS", ""
+    ),
+    # With VLLM_MAMBA_PROTECT_RESUME_STATE on a rank: also keep the attention
+    # block that carries a request's sub-block resume key (the copy-on-write
+    # source of its partial prefix hit) out of LRU eviction until the request
+    # is freed. A next turn that diverges inside that attention block needs
+    # this key as well as the protected Mamba state. Scheduler-side only.
+    "VLLM_MAMBA_PROTECT_RESUME_ATTN": lambda: bool(
+        int(os.getenv("VLLM_MAMBA_PROTECT_RESUME_ATTN", "0"))
+    ),
     # Mamba align admission: when a waiting request's chunk is clipped to zero
     # tokens (less than one block of token budget left), skip to the next
     # waiting request instead of stopping the waiting queue for the step.
@@ -2733,6 +2758,9 @@ def compile_factors() -> dict[str, object]:
         # compiled graphs.
         "VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT",
         "VLLM_MAMBA_ALIGN_ADMIT_SKIP",
+        "VLLM_MAMBA_PROTECT_RESUME_STATE",
+        "VLLM_MAMBA_PROTECT_RESUME_RANKS",
+        "VLLM_MAMBA_PROTECT_RESUME_ATTN",
         # Step log and in-run A/B (vllm/v1/worker/step_log.py): runtime-only;
         # ab_on() returns its default outside executed steps, so traced graphs
         # never see the A/B state.

@@ -400,6 +400,27 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
         )
+        if envs.VLLM_MAMBA_PROTECT_RESUME_STATE:
+            ranks = envs.VLLM_MAMBA_PROTECT_RESUME_RANKS
+            dp_index = self.parallel_config.data_parallel_index
+            if not ranks or str(dp_index) in ranks.split(","):
+                self.kv_cache_manager.block_pool.protect_resume_states = True
+            logger.info(
+                "VLLM_MAMBA_PROTECT_RESUME_STATE: DP index %d, ranks %r -> %s",
+                dp_index,
+                ranks,
+                "on"
+                if self.kv_cache_manager.block_pool.protect_resume_states
+                else "off",
+            )
+            if envs.VLLM_MAMBA_PROTECT_RESUME_ATTN:
+                pool = self.kv_cache_manager.block_pool
+                pool.protect_resume_attn = pool.protect_resume_states
+                logger.info(
+                    "VLLM_MAMBA_PROTECT_RESUME_ATTN: DP index %d -> %s",
+                    dp_index,
+                    "on" if pool.protect_resume_attn else "off",
+                )
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
             1 + self.num_spec_tokens + self.num_lookahead_tokens

@@ -54,6 +54,10 @@ class PassThroughAll2AllManager(All2AllManagerBase):
         )
 
 
+# VLLM_NM4_EPONE (ep_oneshot.py): one-shot exact NVLink dispatch / combine, default off.
+_EPONE = os.environ.get("VLLM_NM4_EPONE", "0").strip().lower() in ("1", "rs", "ag")
+
+
 class AgRsAll2AllManager(All2AllManagerBase):
     """An implementation of all2all communication based on
     all-gather (dispatch) and reduce-scatter (combine).
@@ -85,6 +89,18 @@ class AgRsAll2AllManager(All2AllManagerBase):
         assert sizes is not None
         assert len(sizes) == comm_group.world_size
         return sizes
+
+    def _epone(self, dist_group: Any, sizes: list[int], op: str) -> Any:
+        """VLLM_NM4_EPONE: the one-shot NVLink channel of `dist_group`, or None
+        (flag off, uneven sizes, or the channel is unavailable: NCCL then)."""
+        if not _EPONE:
+            return None
+        from vllm.distributed.device_communicators import ep_oneshot
+
+        if any(s != sizes[0] for s in sizes):
+            ep_oneshot.note_uneven(dist_group, op)
+            return None
+        return ep_oneshot.channel_for(dist_group)
 
     def dispatch_router_logits(
         self,
@@ -135,11 +151,19 @@ class AgRsAll2AllManager(All2AllManagerBase):
         if extra_tensors is not None:
             tensors_to_gather.extend(extra_tensors)
 
-        gathered_tensors = dist_group.all_gatherv(
-            tensors_to_gather,
-            dim=0,
-            sizes=sizes,
-        )
+        gathered_tensors = None
+        ch = self._epone(dist_group, sizes, "ag")
+        if ch is not None:
+            gathered_tensors = ch.all_gather(
+                tensors_to_gather,
+                lambda ts: dist_group.all_gatherv(ts, dim=0, sizes=sizes),
+            )
+        if gathered_tensors is None:
+            gathered_tensors = dist_group.all_gatherv(
+                tensors_to_gather,
+                dim=0,
+                sizes=sizes,
+            )
 
         hidden_states = gathered_tensors[0]
         topk_weights = gathered_tensors[1]
@@ -159,6 +183,11 @@ class AgRsAll2AllManager(All2AllManagerBase):
             hidden_states.shape[0] // dist_group.world_size,
             dist_group,
         )
+        ch = self._epone(dist_group, sizes, "rs")
+        if ch is not None:
+            out = ch.reduce_scatter(hidden_states)
+            if out is not None:
+                return out
         hidden_states = dist_group.reduce_scatterv(hidden_states, dim=0, sizes=sizes)
         return hidden_states
 
@@ -191,6 +220,9 @@ class AgRsAll2AllManager(All2AllManagerBase):
             hidden_states.shape[0] // dist_group.world_size,
             dist_group,
         )
+        ch = self._epone(dist_group, sizes, "rs")
+        if ch is not None and ch.reduce_scatter(hidden_states, output) is not None:
+            return output
         return dist_group.reduce_scatterv_into_output(
             hidden_states,
             output,

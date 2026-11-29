@@ -48,10 +48,12 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.nemotron_shortcut.nvidia import gdp_front as _gdp_front
 from vllm.models.nemotron_shortcut.nvidia import gdp_pdl as _gdp_pdl
 from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast as _snv_prefill_fast
 from vllm.models.nemotron_shortcut.nvidia import gdp_series as _gdp_series
 from vllm.models.nemotron_shortcut.nvidia import gdp_splitgather as _gdp_splitgather
+from vllm.models.nemotron_shortcut.nvidia import mixfork as _mixfork
 from vllm.models.nemotron_shortcut.nvidia import resid_quant as _rq
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     CAKE_FAST,
@@ -771,6 +773,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         b: torch.Tensor,
         a: torch.Tensor,
         core_out: torch.Tensor,
+        _fork: bool | None = None,
+        _fuzz: tuple[str, int] | None = None,
+        _timing: list | None = None,
     ) -> None:
         context_metadata = get_forward_context().attn_metadata
         metadata = (
@@ -795,6 +800,24 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             else self.kv_cache[0].transpose(-1, -2)
         )
         ssm_state = self.kv_cache[1]
+        if (
+            _fork is None
+            and _mixfork.CHECK
+            and spec_masks is not None
+            and attn_metadata.num_prefills > 0
+        ):
+            _mixfork.checked(
+                self._forward,
+                attn_metadata,
+                mixed_vkq,
+                b,
+                a,
+                core_out,
+                conv_state,
+                ssm_state,
+            )
+            return
+        fork = _mixfork.on() if _fork is None else _fork
 
         mixed_vkq = mixed_vkq[:num_actual_tokens]
         b = b[:num_actual_tokens]
@@ -886,8 +909,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
-        results: list[tuple[torch.Tensor | None, torch.Tensor]] = []
-        for token_idx, vkq, b_part, a_part in parts:
+        def run(part) -> tuple[torch.Tensor | None, torch.Tensor] | None:
+            token_idx, vkq, b_part, a_part = part
             is_spec = spec_masks is not None and (only_spec or token_idx is not None)
             if is_spec:
                 core = self._spec_branch(
@@ -902,7 +925,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 )
             else:
                 if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
-                    continue
+                    return None
                 branch = (vkq, b_part, a_part, conv_weights, conv_state, ssm_state)
                 branch_out = core_out if spec_masks is None else out_non
                 if attn_metadata.num_prefills > 0 and _gdp_pdl.wanted():
@@ -912,7 +935,29 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     core = self._non_spec_branch(
                         attn_metadata, *branch, out=branch_out
                     )
-            results.append((token_idx if not only_spec else None, core))
+            return (token_idx if not only_spec else None, core)
+
+        if (
+            fork
+            and spec_masks is not None
+            and not only_spec
+            and attn_metadata.num_prefills > 0
+            and len(parts) == 2
+            and parts[0][0] is not None
+            and parts[1][0] is None
+        ):
+            # A mixed step: the verify (decode rows) and the chunk scan (prefill
+            # rows) touch disjoint rows and state slots; run them concurrently.
+            pair = _mixfork.run_pair(
+                lambda: run(parts[0]),
+                lambda: run(parts[1]),
+                core_out.device,
+                _fuzz,
+                _timing,
+            )
+            results = [r for r in pair if r is not None]
+        else:
+            results = [r for r in map(run, parts) if r is not None]
 
         if not results or spec_masks is None:
             return
@@ -1300,6 +1345,80 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         logger.info_once("fused conv update: conv update fused into the GDP MTP kernel")
         return core.reshape(batch * width, self.num_heads, self.head_dim)
 
+    def _front_chain(
+        self, attn_metadata, mixed_vkq, b, a, conv_weights, conv_state,
+        state_indices, query_start_loc, dt_bias, neg_exp_a, pdl,
+    ):
+        """Today's GDP prefill front end (conv -> split-norm -> gates), for the
+        front-end fusion's in-model check (VLLM_NM4_GDP_FRONT_CHECK)."""
+        conv = causal_conv1d_fn(
+            mixed_vkq.transpose(0, 1),
+            conv_weights,
+            None,
+            activation=self.activation,
+            conv_states=conv_state,
+            has_initial_state=attn_metadata.has_initial_state,
+            cache_indices=state_indices,
+            query_start_loc=query_start_loc,
+            metadata=attn_metadata,
+        ).transpose(0, 1)
+        value, key, query = self._split_heads(conv, l2norm_qk=True, pdl=pdl)
+        g, beta = gdp_gates(
+            a, b, dt_bias, neg_exp_a, self.num_householder, pdl=pdl
+        )
+        return value, key, query, g, beta
+
+    def _front_fused(
+        self, attn_metadata, mixed_vkq, b, a, conv_weights, conv_state,
+        state_indices, query_start_loc, nums_dict, pdl,
+    ):
+        """(value, key, query, (g, beta)) of the GDP prefill front end from one
+        fused launch (gdp_front.py), or None: the caller runs today's kernels."""
+        if (
+            not nums_dict
+            or 8 not in nums_dict
+            or self.activation != "silu"
+            or self.head_dim != 64
+            or self.key_head_dim != 128
+            or conv_weights.size(-1) != 4
+        ):
+            return None
+        neg_exp_a = self.__dict__.get("_snv_neg_exp_a")
+        if neg_exp_a is None:
+            neg_exp_a = self._snv_neg_exp_a = -self.A_log.float().exp()
+        dt_bias = self.dt_bias.float()
+        his = attn_metadata.has_initial_state
+        nv = self.num_householder * self.num_heads
+        nk = self.num_householder * self.num_groups
+        args = (
+            mixed_vkq, conv_weights, conv_state, state_indices, his,
+            query_start_loc, nums_dict[8]["nums"], a, b, dt_bias, neg_exp_a,
+            nv, nk, self.num_groups, self.num_householder,
+        )
+        # the conv kernel launches with PDL wherever the platform has it
+        launch_pdl = bool(pdl) or _gdp_front.platform_pdl()
+        if _gdp_front.CHECK_MODE in ("1", "aa"):
+            got = _gdp_front.check_call(
+                self, attn_metadata, args, conv_state, state_indices,
+                lambda: self._front_chain(
+                    attn_metadata, mixed_vkq, b, a, conv_weights, conv_state,
+                    state_indices, query_start_loc, dt_bias, neg_exp_a, pdl,
+                ),
+                launch_pdl,
+            )
+        else:
+            got = _gdp_front.front(*args, pdl=launch_pdl)
+        if got is None:
+            return None
+        v, k, q, g, beta = got
+        n = v.size(0)
+        return (
+            v.view(n, self.num_householder, self.num_heads, self.head_dim),
+            k.view(n, self.num_householder, self.num_groups, self.key_head_dim),
+            q.view(n, self.num_groups, self.key_head_dim),
+            (g, beta),
+        )
+
     def _non_spec_branch(
         self,
         attn_metadata: GDNAttentionMetadata,
@@ -1327,8 +1446,18 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         raw_vkq = mixed_vkq
 
         nums_dict = getattr(attn_metadata, "nums_dict", None)
+        front = None
+        if attn_metadata.num_prefills > 0 and _gdp_front.GDP_FRONT and MIXED_FAST and GATES_FAST:
+            # GDP front-end fusion (VLLM_NM4_GDP_FRONT, gdp_front.py): conv1d +
+            # split-norm + gates in one launch (bit-identical); None keeps
+            # today's three kernels.
+            front = self._front_fused(
+                attn_metadata, mixed_vkq, b, a, conv_weights, conv_state,
+                state_indices, query_start_loc, nums_dict, pdl,
+            )
         if (
-            attn_metadata.num_prefills > 0
+            front is None
+            and attn_metadata.num_prefills > 0
             and _LAUNCH_REPLAY
             and mixed_vkq.dtype == conv_state.dtype
             and nums_dict is not None
@@ -1379,7 +1508,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     metadata=attn_metadata,
                 ),
             ).transpose(0, 1)
-        elif attn_metadata.num_prefills > 0:
+        elif front is None and attn_metadata.num_prefills > 0:
             mixed_vkq = causal_conv1d_fn(
                 mixed_vkq.transpose(0, 1),
                 conv_weights,
@@ -1391,7 +1520,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 query_start_loc=query_start_loc,
                 metadata=attn_metadata,
             ).transpose(0, 1)
-        else:
+        elif front is None:
             mixed_vkq = causal_conv1d_update(
                 mixed_vkq,
                 conv_state,
@@ -1403,9 +1532,12 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
         # The decode kernel L2-normalizes q/k itself (same rsqrt(sum + 1e-6) as
         # l2norm_fwd, in fp32), saving two kernels per layer and step.
-        value, key, query = self._split_heads(
-            mixed_vkq, l2norm_qk=attn_metadata.num_prefills > 0, pdl=pdl
-        )
+        if front is not None:
+            value, key, query = front[:3]
+        else:
+            value, key, query = self._split_heads(
+                mixed_vkq, l2norm_qk=attn_metadata.num_prefills > 0, pdl=pdl
+            )
         num_tokens = query.size(0)
 
         if attn_metadata.num_prefills > 0:
@@ -1418,7 +1550,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 if neg_exp_a is None:
                     neg_exp_a = self._snv_neg_exp_a = -self.A_log.float().exp()
                 dt_bias = self.dt_bias.float()
-                if GATES_FAST and _LAUNCH_REPLAY:
+                if front is not None:
+                    gates = front[3]
+                elif GATES_FAST and _LAUNCH_REPLAY:
                     nh = self.num_householder
                     gates = _snv_replay.run(
                         (

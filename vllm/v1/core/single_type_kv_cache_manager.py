@@ -870,6 +870,43 @@ class SingleTypeKVCacheManager(ABC):
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # VLLM_MAMBA_PROTECT_RESUME_ATTN: per request, the copy-on-write source
+        # of its sub-block prefix hit, protected until the request is freed.
+        self._resume_protected: dict[str, KVCacheBlock] = {}
+
+    def _apply_cow(
+        self,
+        request_id: str,
+        block_idx: int,
+        source_block: KVCacheBlock,
+        cow_block: KVCacheBlock,
+    ) -> None:
+        super()._apply_cow(request_id, block_idx, source_block, cow_block)
+        if (
+            type(self) is FullAttentionManager
+            and self.block_pool.protect_resume_attn
+            and source_block.block_hash is not None
+        ):
+            # The source alone keeps the sub-block key this request resumed
+            # at: its private copy gets the request's own keys. A next turn
+            # that re-renders the tail of this prompt diverges inside this
+            # block and needs that key (with the protected Mamba state at the
+            # same position) while this request is still running.
+            previous = self._resume_protected.pop(request_id, None)
+            if previous is not None:
+                self.block_pool.unprotect(previous, to_tail=False)
+            self.block_pool.protect(source_block)
+            self._resume_protected[request_id] = source_block
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        resume_block = self._resume_protected.pop(request_id, None)
+        if resume_block is not None:
+            # Back to plain LRU at the tail, next to the request's own chain.
+            self.block_pool.unprotect(resume_block, to_tail=True)
+        return super().pop_blocks_for_free(request_id)
+
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1964,6 +2001,12 @@ class MambaManager(SingleTypeKVCacheManager):
             # referenced on the request's behalf until it is freed. Empty
             # unless `hold_prompt_checkpoint`.
             self._boundary_blocks: dict[str, KVCacheBlock] = {}
+            # VLLM_MAMBA_PROTECT_RESUME_STATE: per request, the resume state its
+            # hold released when it moved to the request's own prompt boundary.
+            # Protected from LRU eviction in the block pool until the request
+            # is freed, so a next turn that diverges before that boundary can
+            # resume there (`_retain_boundary_block`, `pop_blocks_for_free`).
+            self._resume_protected: dict[str, KVCacheBlock] = {}
 
     @classmethod
     def find_longest_cache_hit(
@@ -2475,6 +2518,11 @@ class MambaManager(SingleTypeKVCacheManager):
                 for entry in self._pending_boundary_state_offloads
                 if entry[0] != request_id
             ]
+            resume_block = self._resume_protected.pop(request_id, None)
+            if resume_block is not None:
+                # Back to plain LRU, at the tail: the request's next turn
+                # arrives right after it ends.
+                self.block_pool.unprotect(resume_block, to_tail=True)
             boundary_block = self._boundary_blocks.pop(request_id, None)
             if boundary_block is not None:
                 blocks = super().pop_blocks_for_free(request_id)
@@ -2615,6 +2663,12 @@ class MambaManager(SingleTypeKVCacheManager):
             return
         if held is not None:
             self.block_pool.free_blocks([held])
+            if getattr(self.block_pool, "protect_resume_states", False):
+                previous = self._resume_protected.pop(request_id, None)
+                if previous is not None:
+                    self.block_pool.unprotect(previous, to_tail=False)
+                self.block_pool.protect(held)
+                self._resume_protected[request_id] = held
         block.ref_cnt += 1
         self._boundary_blocks[request_id] = block
 

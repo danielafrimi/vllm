@@ -95,10 +95,20 @@ _AB_GPU_DELAY_US: int = max(
 )
 # torch.cuda._sleep cycles per microsecond, measured at the first gpudelay.
 _spin_cycles_per_us: float | None = None
+# Callables run on the host at the end of every executed step, outside any CUDA graph capture (e.g. the periodic report of
+# a debug check: ep_oneshot.py with VLLM_NM4_EPONE_CHECK_DIR). Only while the step hooks are installed (ENABLED).
+_STEP_END: list[Callable[[], None]] = []
 
 # True when either feature is on: only then are the worker hooks installed and
 # does the scheduler fill SchedulerOutput.iteration_details for them.
 ENABLED: bool = bool(_LOG_DIR or _AB_LEVERS)
+
+
+def on_step_end(fn: Callable[[], None]) -> bool:
+    """Run `fn` at the end of every executed step; False when the step hooks are off."""
+    if ENABLED:
+        _STEP_END.append(fn)
+    return ENABLED
 
 # NM4: with VLLM_NM4_MEM_STATS_S > 0, every logging rank logs its torch
 # allocator stats (reserved vs allocated, alloc retries, OOMs) and device free
@@ -364,6 +374,8 @@ def _finish() -> None:
     row, st.row = st.row, None
     now = time.perf_counter()
     st.t_last_end = now
+    for fn in _STEP_END:
+        fn()
     log = st.log
     if log is None:
         return
