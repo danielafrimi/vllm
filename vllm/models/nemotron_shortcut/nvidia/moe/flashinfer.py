@@ -490,3 +490,39 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
             clamped_relu2_limit=self.clamp_limit,
             routing_weights_before_fc2=True,
         )
+
+    def apply_deterministic(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        a1q_scale: torch.Tensor,
+    ) -> None:
+        """`apply` with FlashInfer's deterministic two-stage finalize instead of
+        the atomic BF16 one (VLLM_NM4_MOE_MASK_PAD_CHECK only)."""
+        assert self.w1_scale is not None and self.w2_scale is not None
+        _cute_dsl_fused_moe()(
+            x=hidden_states,
+            x_sf=a1q_scale.unsqueeze(-1),
+            token_selected_experts=topk_ids.to(torch.int32).contiguous(),
+            token_final_scales=topk_weights.float().contiguous(),
+            w1_weight=w1,
+            w1_weight_sf=self.w1_scale,
+            w1_alpha=self.g1_alphas,
+            fc2_input_scale=self.a2_gscale,
+            w2_weight=w2,
+            w2_weight_sf=self.w2_scale,
+            w2_alpha=self.g2_alphas,
+            num_experts=self.global_num_experts,
+            top_k=self.topk,
+            num_local_experts=self.local_num_experts,
+            local_expert_offset=self.local_expert_offset,
+            moe_output=output,
+            activation_type=int(_activation_type().ClampedRelu2),
+            clamped_relu2_limit=self.clamp_limit,
+            routing_weights_before_fc2=True,
+            use_fused_finalize=False,
+        )

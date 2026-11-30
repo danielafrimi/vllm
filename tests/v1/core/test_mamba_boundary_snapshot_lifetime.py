@@ -453,7 +453,5 @@ def test_hold_changes_only_the_boundary_block_lifetime(monkeypatch):
 
 def test_hold_flags_stay_out_of_compile_factors(monkeypatch):
     monkeypatch.setenv("VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT", "1")
-    monkeypatch.setenv("VLLM_MAMBA_ALIGN_ADMIT_SKIP", "1")
     factors = envs.compile_factors()
     assert "VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT" not in factors
-    assert "VLLM_MAMBA_ALIGN_ADMIT_SKIP" not in factors

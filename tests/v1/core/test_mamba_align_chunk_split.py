@@ -15,11 +15,10 @@ import pytest
 import torch
 
 from tests.v1.core.test_prefix_caching import make_request
-from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
@@ -28,10 +27,9 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     is_mamba_prefill_checkpoint_valid,
 )
-from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
-from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, new_kv_cache_group
+from .utils import create_requests, new_kv_cache_group
 
 pytestmark = pytest.mark.cpu_test
 
@@ -429,78 +427,3 @@ def test_junction_stop_is_floored_to_the_block_grid(resume_at: int) -> None:
         num_prefill_checkpoint_blocks=1,
     )
     assert resume_at + num_new == junction // MAMBA_BLOCK_SIZE * MAMBA_BLOCK_SIZE
-
-
-def _admit_request(request_id: str, num_tokens: int, token: int) -> Request:
-    params = SamplingParams(max_tokens=2, ignore_eos=True)
-    params.update_from_generation_config({}, EOS_TOKEN_ID)
-    return Request(
-        request_id=request_id,
-        prompt_token_ids=[token] * num_tokens,
-        sampling_params=params,
-        pooling_params=None,
-        block_hasher=get_request_block_hasher(ATTN_BLOCK_SIZE, sha256),
-    )
-
-
-@pytest.mark.parametrize("admit_skip", [False, True], ids=["break", "skip"])
-def test_mamba_align_admit_skip(
-    monkeypatch: pytest.MonkeyPatch, admit_skip: bool
-) -> None:
-    """A waiting request whose aligned chunk does not fit the step's leftover
-    token budget stops the waiting queue for the step (the default). With
-    VLLM_MAMBA_ALIGN_ADMIT_SKIP a later request that finishes its prompt within
-    that budget runs, and the clipped request keeps its place at the head."""
-    monkeypatch.setenv("VLLM_MAMBA_ALIGN_ADMIT_SKIP", str(int(admit_skip)))
-    init_none_hash(sha256)
-    scheduler = create_scheduler(
-        max_num_batched_tokens=40,
-        max_model_len=256,
-        enable_prefix_caching=True,
-        skip_tokenizer_init=True,
-        mamba_layer_config=MambaManager.layer_config(
-            MambaSpec(
-                block_size=ATTN_BLOCK_SIZE, shapes=((1, 1),), dtypes=(torch.float32,)
-            ),
-            enable_prefix_caching=True,
-        ),
-    )
-    assert scheduler.mamba_align_admit_skip == admit_skip
-    first = _admit_request("first", 100, 1)
-    clipped = _admit_request("clipped", 100, 2)
-    short = _admit_request("short", 5, 3)
-    for request in (first, clipped, short):
-        scheduler.add_request(request)
-
-    def run_step() -> dict[str, int]:
-        output = scheduler.schedule()
-        req_ids = list(output.num_scheduled_tokens)
-        sampled = [
-            []
-            if scheduler.requests[r].num_computed_tokens
-            < scheduler.requests[r].num_tokens
-            else [0]
-            for r in req_ids
-        ]
-        scheduler.update_from_output(
-            output, ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled)
-        )
-        return dict(output.num_scheduled_tokens)
-
-    scheduled = run_step()
-    # The first chunk stops at the last block boundary within the budget,
-    # leaving 8 tokens: not enough for `clipped` to reach a block boundary.
-    assert scheduled["first"] == 32
-    assert "clipped" not in scheduled
-    if admit_skip:
-        assert scheduled["short"] == 5
-        assert scheduler.waiting.peek_request() is clipped
-    else:
-        assert "short" not in scheduled
-
-    for _ in range(40):
-        if not scheduler.has_unfinished_requests():
-            break
-        run_step()
-    assert not scheduler.has_unfinished_requests()
-    assert all(r.is_finished() for r in (first, clipped, short))

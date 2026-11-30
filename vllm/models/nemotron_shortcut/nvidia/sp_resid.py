@@ -376,7 +376,7 @@ def resid_into(x, out, u1, ret1, gain1, u2, u2b, ret2, gain2, la, na, lb, nb, sb
         HAS_U1=u1 is not None, HAS_U2=u2 is not None, U2_SPLIT=u2b is not None,
         STORE=bool(store), NREAD=int(nread), A_MODE=int(a_mode), B_MODE=int(b_mode),
         B_PAT=int(b_pat), XBLOCK=1, R0_BLOCK=int(r0_block), USE_PDL=pdl,
-        KT=kt, NKP2=triton.next_power_of_2(kt * 4),
+        KT=kt, NKP2=triton.next_power_of_2(kt * 4), PF_MODE=0,
         num_warps=8, num_stages=1, **extra,
     )  # fmt: skip
     return outs

@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from vllm.v1.sample.ops import topk_topp_triton as tt
-from vllm.v1.sample.ops import topp_fast_triton as tf
+from vllm.models.nemotron_shortcut.nvidia.sample import topp_fast_triton as tf
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState

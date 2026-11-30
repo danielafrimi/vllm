@@ -179,15 +179,6 @@ if TYPE_CHECKING:
     VLLM_MAMBA_PROTECT_RESUME_STATE: bool = False
     VLLM_MAMBA_PROTECT_RESUME_RANKS: str = ""
     VLLM_MAMBA_PROTECT_RESUME_ATTN: bool = False
-    VLLM_MAMBA_ALIGN_ADMIT_SKIP: bool = False
-    VLLM_NM4_RQ: str = ""
-    VLLM_NM4_SP: int = 0
-    VLLM_NM4_SP_RS: bool = False
-    VLLM_NM4_SP_FC2_ROWS: bool = False
-    VLLM_NM4_SP_IDX_ROWS: bool = False
-    VLLM_SDSA_DECODE_FMHA_NATURAL: bool = False
-    VLLM_SDSA_NVFP4_NATIVE: bool = False
-    VLLM_SDSA_NVFP4_NATIVE_CHECK: int = 0
     VLLM_STEP_LOG_DIR: str | None = None
     VLLM_STEP_LOG_RANKS: str = "0"
     VLLM_STEP_LOG_PHASES: bool = False
@@ -197,7 +188,6 @@ if TYPE_CHECKING:
     VLLM_NM4_FUSED_TOPK: bool = False
     VLLM_NM4_FP4_TACTICS: str = ""
     VLLM_NM4_FP4_TACTICS_LOG: str = "/tmp/nm4_fp4_tactics"
-    VLLM_NM4_MOE_FC1: str = ""
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
@@ -1612,59 +1602,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MAMBA_PROTECT_RESUME_ATTN": lambda: bool(
         int(os.getenv("VLLM_MAMBA_PROTECT_RESUME_ATTN", "0"))
     ),
-    # Mamba align admission: when a waiting request's chunk is clipped to zero
-    # tokens (less than one block of token budget left), skip to the next
-    # waiting request instead of stopping the waiting queue for the step.
-    "VLLM_MAMBA_ALIGN_ADMIT_SKIP": lambda: bool(
-        int(os.getenv("VLLM_MAMBA_ALIGN_ADMIT_SKIP", "0"))
-    ),
-    # Nemotron Shortcut residual / quant folds (resid_quant.py): a comma list of
-    # resid_q, fc1_q8, moe_add, gnorm_q, relu2_q, gdp_nozero, or "all". Changes
-    # the traced graph, so it is part of the compile-cache key. Default off.
-    "VLLM_NM4_RQ": lambda: os.getenv("VLLM_NM4_RQ", ""),
-    # Nemotron Shortcut sequence-parallel block boundaries (sp_resid.py): forwards
-    # of at least this many rows (mixed steps) reduce, run the residual and the
-    # replicated layers on this rank's rows and all-gather; 0 = off (default).
-    # Changes the traced graph: part of the compile-cache key.
-    "VLLM_NM4_SP": lambda: int(os.getenv("VLLM_NM4_SP", "0") or 0),
-    # With VLLM_NM4_SP: an exact reduce-scatter (FlashInfer's two-shot arithmetic)
-    # instead of today's all-reduce + rows, where FlashInfer's all-reduce serves.
-    "VLLM_NM4_SP_RS": lambda: os.getenv("VLLM_NM4_SP_RS", "0") == "1",
-    # With VLLM_NM4_SP: the MoE latent fc2 on this rank's rows instead of all rows
-    # (faster; not bit-identical: its FP8 GEMM tactic depends on M).
-    "VLLM_NM4_SP_FC2_ROWS": lambda: os.getenv("VLLM_NM4_SP_FC2_ROWS", "0") == "1",
-    # With VLLM_NM4_SP: the SDSA indexer q / k GEMMs on this rank's rows instead of at
-    # today's M (faster; not bit-identical: its FP8 GEMM tactic depends on M).
-    "VLLM_NM4_SP_IDX_ROWS": lambda: os.getenv("VLLM_NM4_SP_IDX_ROWS", "0") == "1",
-    # Nemotron 4 SDSA with an NVFP4 KV cache: the trtllm-gen FMHA over each
-    # decode conversion launch's rows (MTP verify and draft rows, and the
-    # decode rows of mixed steps) runs as ONE launch in trtllm-gen's own
-    # launch config for that many rows, instead of 32-row blocks in the config
-    # of a 32-row launch (FlashInfer's config batch: each row's 2,048 keys split
-    # over 4 CTAs). Same precision, another KV partition / summation order:
-    # outputs are not bit-identical to the 32-row blocks. Read once per layer
-    # at construction; it stays in the compile-cache key.
-    "VLLM_SDSA_DECODE_FMHA_NATURAL": lambda: bool(
-        int(os.getenv("VLLM_SDSA_DECODE_FMHA_NATURAL", "0"))
-    ),
-    # Nemotron 4 SDSA with an NVFP4 KV cache: decode rows (MTP verify and draft
-    # rows, and the decode rows of mixed steps) attend straight from the NVFP4
-    # cache (sdsa/nvfp4_native.py: no compaction, no FP8 workspace, no per-row
-    # gather) instead of converting their selected keys to FP8 for trtllm-gen.
-    # Same K/V bytes and precision (E4M3 Q/K/V/P, FP32 softmax, BF16 output);
-    # another kernel, so not bit-identical. Read once per layer at
-    # construction (host side); default off. A host-side refusal on the first
-    # (eager) call falls back to the conversion path for good.
-    "VLLM_SDSA_NVFP4_NATIVE": lambda: bool(
-        int(os.getenv("VLLM_SDSA_NVFP4_NATIVE", "0"))
-    ),
-    # Debug (kernel-level check on served inputs): N > 0 runs the native decode
-    # kernel next to the active path on every N-th eager decode launch (mixed
-    # steps), compares the outputs and logs running statistics (and the decode
-    # requests' union sizes). Host syncs; never during graph capture. Default 0.
-    "VLLM_SDSA_NVFP4_NATIVE_CHECK": lambda: int(
-        os.getenv("VLLM_SDSA_NVFP4_NATIVE_CHECK", "0")
-    ),
     # Per-step log (vllm/v1/worker/step_log.py): if set, the TP-rank-0 worker of
     # each engine appends one CSV row per executed step to a file in this dir.
     "VLLM_STEP_LOG_DIR": lambda: os.getenv("VLLM_STEP_LOG_DIR") or None,
@@ -1705,14 +1642,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NM4_FP4_TACTICS_LOG": lambda: os.getenv(
         "VLLM_NM4_FP4_TACTICS_LOG", "/tmp/nm4_fp4_tactics"
     ),
-    # Exact rewrites of FlashInfer's pre-FC2 GEMM1 epilogue for the Nemotron
-    # Shortcut NVFP4 experts (models/nemotron_shortcut/nvidia/moe/fc1_epi.py):
-    # comma list of "p2div" (div.full(v, L) as v * (1 / L) for a power-of-two
-    # clamp L), "afold" (1 / L folded into alpha on full tiles), "pk" (packed
-    # f32x2 multiplies) and "bfch" (relu and square on packed BF16 pairs). The
-    # same output bits (see fc1_epi.py for the exact domain); applied only to
-    # the FlashInfer build it was written against. Default off (unset/empty).
-    "VLLM_NM4_MOE_FC1": lambda: os.getenv("VLLM_NM4_MOE_FC1", ""),
     "VLLM_DISABLE_COMPILE_CACHE": disable_compile_cache,
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.
@@ -2757,7 +2686,6 @@ def compile_factors() -> dict[str, object]:
         # Scheduler-side KV block lifetime and admission order; no effect on
         # compiled graphs.
         "VLLM_MAMBA_HOLD_PROMPT_CHECKPOINT",
-        "VLLM_MAMBA_ALIGN_ADMIT_SKIP",
         "VLLM_MAMBA_PROTECT_RESUME_STATE",
         "VLLM_MAMBA_PROTECT_RESUME_RANKS",
         "VLLM_MAMBA_PROTECT_RESUME_ATTN",
@@ -2934,5 +2862,18 @@ def compile_factors() -> dict[str, object]:
 
     for var in ray_noset_env_vars:
         factors[var] = normalize_value(os.getenv(var))
+
+    # Model flags read with os.environ (not registered above) can change what
+    # the model traces; key them as well, so a cached graph is never reused
+    # under other values. Names that only point at files or set report
+    # intervals stay out.
+    for var in sorted(os.environ):
+        if (
+            var.startswith(("VLLM_NM4_", "VLLM_SDSA_", "VLLM_MTP_"))
+            and var not in environment_variables
+            and var not in ignored_factors
+            and not var.endswith(("_DIR", "_LOG", "_PATH", "_REPORT_S", "_STATS_S"))
+        ):
+            factors[var] = normalize_value(os.environ[var])
 
     return factors

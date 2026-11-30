@@ -471,12 +471,6 @@ class Scheduler(SchedulerInterface):
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.enable_prefix_caching
         )
-        # VLLM_MAMBA_ALIGN_ADMIT_SKIP: a waiting request whose aligned chunk is
-        # clipped to zero is skipped for this step instead of stopping the
-        # waiting queue.
-        self.mamba_align_admit_skip = (
-            self.need_mamba_block_aligned_split and envs.VLLM_MAMBA_ALIGN_ADMIT_SKIP
-        )
         self.pp_microbatch_cap = PPMicrobatchCap.create(
             self, self.parallel_config.pipeline_parallel_size
         )
@@ -1455,13 +1449,6 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
-                            if self.mamba_align_admit_skip:
-                                # Less than a block of budget is left for this
-                                # request's next aligned chunk; a later request
-                                # that finishes its prompt within it can still
-                                # run. This one keeps its place at the head.
-                                skip_request(request_queue)
-                                continue
                             break
                         if (
                             pad_spec_decode

@@ -131,37 +131,13 @@ class DistributionBasedRouting(RoutingStrategy):
 
         return topk_weights, topk_ids
 
-    def _route_uniform_fused(
-        self,
-        num_tokens: int,
-        num_experts: int,
-        top_k: int,
-        device: torch.device,
-        indices_type: torch.dtype,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """VLLM_NM4_FUSED_TOPK: the uniform strategy's routing with the fused
-        top-k kernel the real logit-space router uses. Same draws (the same
-        torch.rand call), same id sets, ids in descending score order (equal
-        scores: ascending id; torch's bitonic sort may order those slots
-        differently), all-one weights, `indices_type` ids."""
-        from vllm.model_executor.layers.fused_moe.router.fused_logit_bias_topk import (  # noqa: E501
-            fused_logit_bias_topk,
+    def _route_uniform_fused(self, *args):
+        """VLLM_NM4_FUSED_TOPK: the model folder's fused uniform routing."""
+        from vllm.models.nemotron_shortcut.nvidia.moe.fused_topk import (
+            _route_uniform_fused,
         )
 
-        logger.info_once(
-            "Routing simulation: uniform top-k with the fused kernel "
-            "(VLLM_NM4_FUSED_TOPK)"
-        )
-        scores = torch.rand(num_tokens, num_experts, device=device)
-        return fused_logit_bias_topk(
-            scores,
-            None,
-            top_k,
-            sigmoid_weights=False,
-            renormalize=False,
-            sorted_ids=True,
-            indices_dtype=indices_type,
-        )
+        return _route_uniform_fused(self, *args)
 
     @property
     def supports_monolithic_logits(self) -> bool:

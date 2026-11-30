@@ -969,8 +969,13 @@ def apply_top_p_fast(
     events: list | None = None,
     rare_multi: bool | None = None,
     out: torch.Tensor | None = None,
-) -> None:
+    stop_before_mask: bool = False,
+) -> dict[str, torch.Tensor] | None:
     """Mask `logits` in place exactly like `_topk_topp_kernel` with k=None.
+
+    With `stop_before_mask`, return the workspace after the pivot search
+    (per-row mode / pivot / tie state) without masking: callers that apply the
+    masking rule themselves on load (VLLM_NM4_TOPP_FOLD).
 
     `block_size`, `block_size_trunc` and `num_warps` must be the values the
     monolithic dispatch uses on this device: they fix the per-tile reduction
@@ -1116,6 +1121,8 @@ def apply_top_p_fast(
     if debug is not None:
         debug["mode_final"] = ws["state_i"][:batch, 0].clone()
     _record(events)
+    if stop_before_mask:
+        return ws
     _tpf_mask_kernel[(batch, num_tiles)](
         logits,
         stride0,
@@ -1141,6 +1148,7 @@ def apply_top_p_fast(
         **common,
     )
     _record(events)
+    return None
 
 
 def _monolithic_block_config(device_type: str) -> tuple[int, int, int]:
@@ -1176,13 +1184,14 @@ def apply_top_p_monolithic(
     p: torch.Tensor,
     mask_value: float,
     out: torch.Tensor | None = None,
-) -> None:
+    stop_before_mask: bool = False,
+) -> dict[str, torch.Tensor] | None:
     """`apply_top_p_fast` with the monolithic kernel's tile configuration.
     With `out`, the sigma table is taken in `out`'s dtype."""
     block_size, block_size_trunc, num_warps = _monolithic_block_config(
         logits.device.type
     )
-    apply_top_p_fast(
+    return apply_top_p_fast(
         logits,
         p,
         mask_value,
@@ -1191,4 +1200,5 @@ def apply_top_p_monolithic(
         block_size_trunc,
         num_warps,
         out=out,
+        stop_before_mask=stop_before_mask,
     )

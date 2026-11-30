@@ -25,6 +25,25 @@ to the separate pass (same values, same bytes):
   rows it leaves unwritten (padding rows, profile runs), so every row holds what
   the zero fill gave it.
 
+Faster exact kernels for three of the folds (``VLLM_NM4_SMK``, default off; a
+comma list of ``gnorm``, ``relu2``, ``resid`` or ``all``; internal notes). Each
+computes every output byte as the fold's kernel does (same statements per
+element, same reduction trees); only the work per thread, the NVFP4 packing and
+the store width change:
+
+* ``gnorm``: gnorm_q without the second load and silu of the same elements
+  (the transcribed Inductor kernel computes x * silu(z) twice), 2 (row, head)
+  slots per thread instead of one, E2M1 pairs in one cvt and 32-bit data stores;
+* ``relu2``: relu2_q with E2M1 pairs in one cvt and 32-bit data stores in the
+  value's own layout (no shared-memory layout conversion before the store);
+* ``resid``: the boundary kernel capped at 128 registers where it holds two
+  residual writes (MoE end: 142 / 152 registers, one 8-warp CTA per SM; capped:
+  two), as the GDP-end variant already runs.
+
+``VLLM_NM4_SMK_CHECK=1`` (test only) also runs the fold's kernel on every call
+(eager and in CUDA graphs) and counts differing output bytes on the device; one
+``[smk-check] {json}`` line per process at exit.
+
 Opt-in folds (named explicitly, never part of ``all``):
 
 * ``fc2_q8``: the MoE's routed output transform (RMSNorm, then the latent fc2's
@@ -87,6 +106,42 @@ def _parse(value: str) -> frozenset:
 
 
 RQ = _parse(os.environ.get("VLLM_NM4_RQ", ""))
+
+SMK_KINDS = ("gnorm", "relu2", "resid")
+
+
+def _parse_smk(value: str) -> frozenset:
+    names = {v.strip() for v in value.split(",") if v.strip()}
+    if "all" in names:
+        names = (names - {"all"}) | set(SMK_KINDS)
+    unknown = names - set(SMK_KINDS)
+    if unknown:
+        raise ValueError(f"VLLM_NM4_SMK: unknown kernels {sorted(unknown)} (known: {SMK_KINDS})")
+    return frozenset(names)
+
+
+SMK = _parse_smk(os.environ.get("VLLM_NM4_SMK", ""))
+SMK_CHECK = os.environ.get("VLLM_NM4_SMK_CHECK", "0") == "1"
+# The resid kernel's register cap (VLLM_NM4_SMK=resid) where it holds two writes.
+SMK_RESID_MAXNREG = 128
+if SMK:  # engagement line for the A/B items (one per process)
+    print(f"[smk] VLLM_NM4_SMK={','.join(sorted(SMK))} check={int(SMK_CHECK)} pid={os.getpid()}", flush=True)
+
+# The shortcut mixer-boundary call of the residual kernel (a mixer write, no
+# MoE write, no store, one read; internal notes): one row per 8-warp CTA at
+# 64 registers (4 CTAs per SM) requests its whole row into L1 up front (at this
+# model's hidden size, more than L1 holds at 4 CTAs). VLLM_NM4_SMX_MID picks
+# another prefetch for that call only, without PDL (T > SMALLT_PDL_MAX):
+# "nopf" none, "l2" the same requests to L2, "l1half" L1 for the first half of
+# the chunks. Scheduling hints only: every value and store is unchanged.
+# VLLM_NM4_SMK_CHECK=1 also runs the incumbent prefetch and counts differing bytes.
+SMX_MID_MODES = {"": 0, "nopf": 1, "l2": 2, "l1half": 3}
+_SMX_MID_NAME = os.environ.get("VLLM_NM4_SMX_MID", "").strip().lower()
+if _SMX_MID_NAME not in SMX_MID_MODES:
+    raise ValueError(f"VLLM_NM4_SMX_MID: unknown mode {_SMX_MID_NAME!r} (known: {sorted(SMX_MID_MODES)})")
+SMX_MID = SMX_MID_MODES[_SMX_MID_NAME]
+if SMX_MID:
+    print(f"[smx] VLLM_NM4_SMX_MID={_SMX_MID_NAME} check={int(SMK_CHECK)} pid={os.getpid()}", flush=True)
 
 
 def enabled(name: str) -> bool:
@@ -242,6 +297,64 @@ def _q_params(GS):
     return gs, rcp6, rgs
 
 
+if os.environ.get("TRITON_INTERPRET", "0") == "1":  # pragma: no cover - no inline asm
+
+    @triton.jit
+    def _e2m1x2_byte(even, odd):
+        return (even * 0).to(tl.int32)
+
+    @triton.jit
+    def _st_u32(ptr, val, m):
+        tl.store(ptr.to(tl.pointer_type(tl.int32)), val, m)
+
+else:
+
+    @triton.jit
+    def _e2m1x2_byte(even, odd):
+        # The byte of a pair: cvt.rn.satfinite.e2m1x2.f32 d, odd, even (odd high
+        # nibble), as cvt_fp16_to_fp4 converts it; the same codes _e2m1_nibble
+        # gives each element on its own.
+        return tl.inline_asm_elementwise(
+            "{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, $2, $1; cvt.u32.u8 $0, t; }",
+            "=r,f,f",
+            [even, odd],
+            dtype=tl.int32,
+            is_pure=True,
+            pack=1,
+        )
+
+    @triton.jit
+    def _st_u32(ptr, val, m):
+        # One 32-bit word per lane, in the layout the value already has.
+        return tl.inline_asm_elementwise(
+            "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.global.b32 [$1], $3; }",
+            "=r,l,r,r",
+            [ptr, m.to(tl.int32), val],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+
+@triton.jit
+def _q4_groups_pk(y, gs, rcp6, rgs):
+    """_q4_groups with the data bytes packed: (E4M3 SF bytes [G], words [G, 2]
+    int32: word h holds the bytes of elements 8h .. 8h + 7 of the group, byte b
+    at bits 8b). Same scale math and the same element products as _q4_groups; a
+    pair's two codes come from one cvt instead of two."""
+    G: tl.constexpr = y.shape[0]
+    amax = tl.max(tl.abs(y), axis=1)
+    sf8 = _e4m3_byte(gs * (amax * rcp6))
+    sfv = sf8.to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    osc = tl.where(sfv != 0.0, _rcp_approx(sfv * rgs), 0.0)
+    v = tl.reshape(y * osc[:, None], [G, 2, 4, 2])
+    even, odd = tl.split(v)
+    byte = _e2m1x2_byte(even, odd)  # [G, 2, 4]
+    sh = (tl.arange(0, 4) * 8)[None, None, :]
+    word = tl.sum(byte << sh, axis=2)  # disjoint fields: the sum is the OR
+    return sf8, word
+
+
 # ----------------------------------------------------------------------------- resid kernel
 @triton.jit
 def _row_ptrs_q(
@@ -258,6 +371,60 @@ def _row_ptrs_q(
             (px, px + H, px + 2 * H, U1 + pu, U2 + pu, U2B + pu, r0_index < H),
         )
     return ptr_t
+
+
+if os.environ.get("TRITON_INTERPRET", "0") == "1":  # pragma: no cover - no inline asm
+
+    @triton.jit
+    def _prefetch_l2(ptrs, m):
+        pass
+
+else:
+
+    @triton.jit
+    def _prefetch_l2(ptrs, m):
+        # resid_fast._prefetch_l1 with the lines requested into L2 only.
+        tl.inline_asm_elementwise(
+            "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p prefetch.global.L2 [$1]; }",
+            "=r,l,r",
+            [ptrs, m],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+
+@triton.jit
+def _prefetch_row_qm(
+    ptr_t, HAS_U1: tl.constexpr, HAS_U2: tl.constexpr, U2_SPLIT: tl.constexpr,
+    NCH: tl.constexpr, PF_MODE: tl.constexpr,
+):
+    """VLLM_NM4_SMX_MID's prefetch (PF_MODE 1 none, 2 L2, 3 L1 for the first
+    half of the chunks); 0 is _prefetch_row_q."""
+    for c in tl.static_range(NCH):
+        p0, p1, p2, pu1, pu2, pu2b, m = ptr_t[c]
+        mi = m.to(tl.int32)
+        if PF_MODE == 2:
+            _prefetch_l2(p0, mi)
+            _prefetch_l2(p1, mi)
+            _prefetch_l2(p2, mi)
+            if HAS_U1:
+                _prefetch_l2(pu1, mi)
+            if HAS_U2:
+                _prefetch_l2(pu2, mi)
+                if U2_SPLIT:
+                    _prefetch_l2(pu2b, mi)
+        if PF_MODE == 3:
+            if c < (NCH + 1) // 2:
+                _rf._prefetch_l1(p0, mi)
+                _rf._prefetch_l1(p1, mi)
+                _rf._prefetch_l1(p2, mi)
+                if HAS_U1:
+                    _rf._prefetch_l1(pu1, mi)
+                if HAS_U2:
+                    _rf._prefetch_l1(pu2, mi)
+                    if U2_SPLIT:
+                        _rf._prefetch_l1(pu2b, mi)
 
 
 @triton.jit
@@ -289,7 +456,7 @@ def _resid_q_row(
     U2_SPLIT: tl.constexpr, STORE: tl.constexpr, NREAD: tl.constexpr,
     A_MODE: tl.constexpr, B_MODE: tl.constexpr, B_PAT: tl.constexpr,
     XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr, USE_PDL: tl.constexpr,
-    KT: tl.constexpr,
+    KT: tl.constexpr, PF_MODE: tl.constexpr,
 ):
     """resid_fast._nm4_resid_smallt_kernel's row, statement for statement, with
     the extra output modes (A_NVFP4 / A_BF16_FP8 / B_NVFP4) and a split U2.
@@ -305,7 +472,10 @@ def _resid_q_row(
     tl.static_assert(XBLOCK == 1)
     ptr_t = _row_ptrs_q(X, U1, U2, U2B, x0, r0_base, H, R0_BLOCK, NCH)
     if not USE_PDL:
-        _prefetch_row_q(ptr_t, HAS_U1, HAS_U2, U2_SPLIT, NCH)
+        if PF_MODE == 0:
+            _prefetch_row_q(ptr_t, HAS_U1, HAS_U2, U2_SPLIT, NCH)
+        else:
+            _prefetch_row_qm(ptr_t, HAS_U1, HAS_U2, U2_SPLIT, NCH, PF_MODE)
 
     zero = tl.full([1, 1], 0.0, tl.float32)
     r1_0 = zero
@@ -480,7 +650,7 @@ def _nm4_resid_q_kernel(
     U2_SPLIT: tl.constexpr, STORE: tl.constexpr, NREAD: tl.constexpr,
     A_MODE: tl.constexpr, B_MODE: tl.constexpr, B_PAT: tl.constexpr,
     XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr, USE_PDL: tl.constexpr,
-    KT: tl.constexpr, NKP2: tl.constexpr,
+    KT: tl.constexpr, NKP2: tl.constexpr, PF_MODE: tl.constexpr,
 ):
     # Programs [0, T): one row each (resid_fast's small-T kernel). Programs
     # [T, roundup(T, 128)) exist only with an NVFP4 output and zero the scale
@@ -492,7 +662,7 @@ def _nm4_resid_q_kernel(
             LA, NA, OA, OA8, QA, SFA, QSA,
             LB, NB, OB, OB1, OB2, SB0, SB1, SB2, QB, SFB, QSB,
             H, HF, EPS_A, EPS_B, FORGET, HAS_U1, HAS_U2, U2_SPLIT, STORE, NREAD,
-            A_MODE, B_MODE, B_PAT, XBLOCK, R0_BLOCK, USE_PDL, KT,
+            A_MODE, B_MODE, B_PAT, XBLOCK, R0_BLOCK, USE_PDL, KT, PF_MODE,
         )  # fmt: skip
     else:
         if USE_PDL:
@@ -508,7 +678,32 @@ def _round128(t):
     return (t + 127) // 128 * 128
 
 
-def resid_fused_q(
+def _argv(args, kwargs, i: int, name: str):
+    return kwargs[name] if name in kwargs else args[i]
+
+
+def resid_fused_q(*args, **kwargs) -> tuple[torch.Tensor, ...]:
+    """_resid_fused_q_impl (arguments below) with VLLM_NM4_SMK=resid's register
+    cap where it applies (the MoE-end writes, no PDL) and VLLM_NM4_SMX_MID's
+    prefetch on the mixer-boundary call (a mixer write, no MoE write, no store,
+    one read)."""
+    smk = "resid" in SMK
+    u2 = _argv(args, kwargs, 4, "u2")
+    mid = 0
+    if SMX_MID and u2 is None and _argv(args, kwargs, 1, "u1") is not None:
+        if not _argv(args, kwargs, 17, "store") and int(_argv(args, kwargs, 18, "nread")) == 1:
+            mid = SMX_MID
+    outs = _resid_fused_q_impl(*args, smk=smk, pf_mode=mid, **kwargs)
+    if smk and SMK_CHECK and u2 is not None:
+        ref = _resid_fused_q_impl(*args, smk=False, **kwargs)
+        _smk_check.add("resid", list(zip(outs, ref)))
+    if mid and SMK_CHECK:
+        ref = _resid_fused_q_impl(*args, smk=smk, pf_mode=0, **kwargs)
+        _smk_check.add("mid", list(zip(outs, ref)))
+    return outs
+
+
+def _resid_fused_q_impl(
     x: torch.Tensor,
     u1: torch.Tensor | None,
     ret1: torch.Tensor | None,
@@ -535,6 +730,8 @@ def resid_fused_q(
     forget: float,
     r0_block: int,
     b_pat: int,
+    smk: bool = False,
+    pf_mode: int = 0,
 ) -> tuple[torch.Tensor, ...]:
     """resid_fast.resid_fused with the folds' outputs. Returns
     ``(streams_or_token, out_a, out_a8, qa, sfa, out_b, out_b1, out_b2, qb, sfb)``
@@ -559,6 +756,9 @@ def resid_fused_q(
         assert H % 64 == 0, H
     pdl = _rf.SMALLT_PDL and T <= _rf.SMALLT_PDL_MAX
     extra = {"launch_pdl": True} if pdl else {}
+    if smk and u2 is not None and not pdl:
+        # Same TTGIR, ptxas allocation capped: 2 CTAs per SM (VLLM_NM4_SMK=resid).
+        extra["maxnreg"] = SMK_RESID_MAXNREG
 
     def p(t):
         return _rf._aligned(t) if t is not None and t.numel() > 0 else x
@@ -579,7 +779,7 @@ def resid_fused_q(
         HAS_U1=u1 is not None, HAS_U2=u2 is not None, U2_SPLIT=u2b is not None,
         STORE=bool(store), NREAD=int(nread), A_MODE=int(a_mode), B_MODE=int(b_mode),
         B_PAT=int(b_pat), XBLOCK=1, R0_BLOCK=int(r0_block), USE_PDL=pdl,
-        KT=kt, NKP2=triton.next_power_of_2(kt * 4),
+        KT=kt, NKP2=triton.next_power_of_2(kt * 4), PF_MODE=0 if pdl else int(pf_mode),
         num_warps=8, num_stages=1, **extra,
     )  # fmt: skip
     del dev
@@ -749,7 +949,60 @@ def _relu2_q_kernel(
         _zero_sf_row(SF, T + (pid - n_main), KT, NKP2)
 
 
+@triton.jit(do_not_specialize=["T"])
+def _relu2_q2_kernel(
+    X, GS, Q, SF, T, x_stride,
+    H: tl.constexpr, BLOCK_G: tl.constexpr, KT: tl.constexpr, NKP2: tl.constexpr,
+):
+    """_relu2_q_kernel (VLLM_NM4_SMK=relu2): the same statements per element;
+    the NVFP4 bytes come from _q4_groups_pk and are stored as 32-bit words in
+    the value's layout, the SF bytes with _st_u8 (no layout conversion)."""
+    GPR: tl.constexpr = H // 16  # groups per row
+    pid = tl.program_id(0)
+    n_main = (T * GPR + BLOCK_G - 1) // BLOCK_G
+    if pid < n_main:
+        gs, rcp6, rgs = _q_params(GS)
+        gi = pid * BLOCK_G + tl.arange(0, BLOCK_G)
+        mg = gi < T * GPR
+        row = gi // GPR
+        kg = gi % GPR
+        j = tl.arange(0, 16)[None, :]
+        tmp0 = tl.load(X + row.to(tl.int64)[:, None] * x_stride + kg[:, None] * 16 + j, mg[:, None], other=0.0)
+        tmp1 = tmp0.to(tl.float32)
+        tmp2 = tl.full([1, 1], 0.0625, tl.float32)
+        tmp3 = tmp1 * tmp2
+        tmp4 = libdevice.tanh(tmp3)
+        tmp5 = tl.full([1, 1], 16.0, tl.float32)
+        tmp6 = tmp4 * tmp5
+        tmp7 = tmp6.to(tl.float32)
+        tmp8 = tl.full([1, 1], 0, tl.int32)
+        tmp9 = tl.maximum(tmp8, tmp7, tl.PropagateNan.ALL)
+        tmp10 = tmp9 * tmp9
+        sf8, word = _q4_groups_pk(tmp10.to(tl.bfloat16).to(tl.float32), gs, rcp6, rgs)
+        col = kg[:, None] * 8 + (tl.arange(0, 2) * 4)[None, :]
+        _st_u32(Q + row[:, None] * (H // 2) + col, word, mg[:, None] & (col >= 0))
+        _st_u8(SF + _sf_offsets(row, kg, KT), sf8, mg)
+    else:
+        _zero_sf_row(SF, T + (pid - n_main), KT, NKP2)
+
+
+RELU2_Q2_BLOCK_G = 256
+RELU2_Q2_WARPS = 4
+
+
 def relu2_quant(x: torch.Tensor, gs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if "relu2" in SMK:
+        q, sf = _relu2_quant_impl(x, gs, True)
+        if SMK_CHECK:
+            q0, sf0 = _relu2_quant_impl(x, gs, False)
+            _smk_check.add("relu2", [(q, q0), (sf, sf0)])
+        return q, sf
+    return _relu2_quant_impl(x, gs, False)
+
+
+def _relu2_quant_impl(
+    x: torch.Tensor, gs: torch.Tensor, v2: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
     T, H = x.shape
     assert x.dtype == torch.bfloat16 and x.stride(-1) == 1 and H % 64 == 0
     q = x.new_empty((T, H // 2), dtype=torch.uint8)
@@ -757,6 +1010,14 @@ def relu2_quant(x: torch.Tensor, gs: torch.Tensor) -> tuple[torch.Tensor, torch.
     if T == 0:
         return q, sf
     kt = H // 64
+    if v2:
+        block_g = RELU2_Q2_BLOCK_G
+        n_main = triton.cdiv(T * (H // 16), block_g)
+        _relu2_q2_kernel[(n_main + _round128(T) - T,)](
+            x, gs, q, sf, T, x.stride(0), H=H, BLOCK_G=block_g, KT=kt,
+            NKP2=triton.next_power_of_2(kt * 4), num_warps=RELU2_Q2_WARPS,
+        )  # fmt: skip
+        return q, sf
     block_g = 256
     n_main = triton.cdiv(T * (H // 16), block_g)
     _relu2_q_kernel[(n_main + _round128(T) - T,)](
@@ -869,8 +1130,125 @@ def _gnorm_q_kernel(
         _zero_sf_row(SF, T + (pid - n_main), KT, NKP2)
 
 
+@triton.jit
+def _gnorm_sumsq8(s, XBLOCK: tl.constexpr):
+    """[XBLOCK, 64] -> [XBLOCK, 8]: each lane's 8 values (e = 4 b2 + 2 b1 + b0)
+    reduced as the fold's kernel reduces them (see _gnorm_q2_kernel)."""
+    v = tl.reshape(s, [XBLOCK, 8, 2, 2, 2])  # (slot, lane, b2, b1, b0)
+    ev, od = tl.split(v)  # b0 = 0 / 1
+    ev_lo, ev_hi = tl.split(ev)  # b1 = 0 / 1
+    od_lo, od_hi = tl.split(od)
+    s0, s4 = tl.split(ev_lo)  # b2 = 0 / 1
+    s2, s6 = tl.split(ev_hi)
+    s1, s5 = tl.split(od_lo)
+    s3, s7 = tl.split(od_hi)
+    la = tl.fma(s0, s0, _rf._mul_rn(s2, s2))
+    lb = tl.fma(s1, s1, _rf._mul_rn(s3, s3))
+    lc = tl.fma(s4, s4, _rf._mul_rn(s6, s6))
+    ld = tl.fma(s5, s5, _rf._mul_rn(s7, s7))
+    return _rf._add_rn(_rf._add_rn(la, lc), _rf._add_rn(lb, ld))
+
+
+@triton.jit(do_not_specialize=["T"])
+def _gnorm_q2_kernel(
+    X, Z, W, GS, Q, SF, T,
+    NG: tl.constexpr, EPS: tl.constexpr, XBLOCK: tl.constexpr, KT: tl.constexpr,
+    NKP2: tl.constexpr,
+):
+    """_gnorm_q_kernel (VLLM_NM4_SMK=gnorm) with each element loaded and its
+    x * silu(z) computed once: the transcribed Inductor kernel loads x and z a
+    second time ((index) % (W_N * T), the same elements) and recomputes the
+    product for the output (tmp15 .. tmp23), the same value as tmp9. The
+    reduction keeps its [XBLOCK, 64] tile with 8 lanes x 8 values per (row,
+    head) slot (the layout fixes the tree), here with 2 slots per thread. The
+    NVFP4 bytes come from _q4_groups_pk and leave as 32-bit words."""
+    R0_BLOCK: tl.constexpr = 64
+    W_N: tl.constexpr = NG * 64
+    pid = tl.program_id(0)
+    xnumel = T * NG
+    n_main = (xnumel + XBLOCK - 1) // XBLOCK
+    if pid < n_main:
+        xoffset = pid * XBLOCK
+        xindex = xoffset + tl.arange(0, XBLOCK)[:, None]
+        xmask = xindex < xnumel
+        r0_index = tl.arange(0, R0_BLOCK)[None, :]
+        r0_1 = r0_index
+        x0 = xindex
+        tmp0 = tl.load(
+            X + (r0_1 + 64 * x0), xmask, eviction_policy="evict_last", other=0.0
+        ).to(tl.float32)
+        tmp2 = tl.load(
+            Z + (r0_1 + 64 * x0), xmask, eviction_policy="evict_last", other=0.0
+        ).to(tl.float32)
+        tmp30 = tl.load(
+            W + ((r0_1 + 64 * x0) % W_N), xmask, eviction_policy="evict_last", other=0.0
+        ).to(tl.float32)
+        tmp1 = tmp0.to(tl.float32)
+        tmp3 = tmp2.to(tl.float32)
+        tmp4 = -tmp3
+        tmp5 = libdevice.exp(tmp4)
+        tmp6 = tl.full([1, 1], 1.0, tl.float32)
+        tmp7 = tmp5 + tmp6
+        tmp8 = tmp3 / tmp7
+        tmp9 = tmp1 * tmp8
+        # tmp14 = sum over the slot of where(xmask, tmp9 * tmp9, 0), in the
+        # order and roundings of the fold's kernel (its PTX): per lane, values
+        # e = 0 .. 7 (columns 8 lane + e) -> fma(s0, s0, s2^2) + fma(s4, s4, s6^2)
+        # and fma(s1, s1, s3^2) + fma(s5, s5, s7^2) (squares on the right
+        # rounded), then their sum, the mask, and the 8-lane butterfly
+        # (xor 4, 2, 1). Written out because LLVM's select hoisting and FMA
+        # contraction there depend on the surrounding code.
+        part = _gnorm_sumsq8(tmp9, XBLOCK)
+        tmp13 = tl.where(xmask, part, 0)
+        tmp14 = tl.sum(tmp13, 1)[:, None].to(tl.float32)
+        tmp23 = tmp9
+        tmp24 = tl.full([1, 1], 64.0, tl.float32)
+        tmp25 = tmp14 / tmp24
+        tmp26 = tl.full([1, 1], EPS, tl.float32)
+        tmp27 = tmp25 + tmp26
+        tmp28 = libdevice.rsqrt(tmp27)
+        tmp29 = tmp23 * tmp28
+        tmp31 = tmp30.to(tl.float32)
+        tmp32 = tmp29 * tmp31
+        tmp33 = tmp32.to(tl.float32)
+        gs, rcp6, rgs = _q_params(GS)
+        y = tl.reshape(tmp33.to(tl.bfloat16).to(tl.float32), [XBLOCK * 4, 16])
+        sf8, word = _q4_groups_pk(y, gs, rcp6, rgs)  # [XBLOCK * 4], [XBLOCK * 4, 2]
+        gi = tl.arange(0, XBLOCK * 4)
+        xg = xoffset + gi // 4  # (row, head) slot of each 16-group
+        mg = xg < xnumel
+        row = xg // NG
+        k = (xg % NG) * 4 + gi % 4  # scale-factor column
+        col = k[:, None] * 8 + (tl.arange(0, 2) * 4)[None, :]
+        _st_u32(Q + row[:, None] * (W_N // 2) + col, word, mg[:, None] & (col >= 0))
+        _st_u8(SF + _sf_offsets(row, k, KT), sf8, mg)
+    else:
+        _zero_sf_row(SF, T + (pid - n_main), KT, NKP2)
+
+
+GNORM_Q2_XBLOCK = 32  # 2 (row, head) slots per thread at 4 warps
+GNORM_Q2_WARPS = 4
+
+
 def gated_norm_quant(
     x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, gs: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if "gnorm" in SMK:
+        q, sf = _gated_norm_quant_impl(x, z, weight, gs, eps, True)
+        if SMK_CHECK:
+            q0, sf0 = _gated_norm_quant_impl(x, z, weight, gs, eps, False)
+            _smk_check.add("gnorm", [(q, q0), (sf, sf0)])
+        return q, sf
+    return _gated_norm_quant_impl(x, z, weight, gs, eps, False)
+
+
+def _gated_norm_quant_impl(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    gs: torch.Tensor,
+    eps: float,
+    v2: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     T, H = x.shape
     assert H % 64 == 0 and x.dtype == z.dtype == weight.dtype == torch.bfloat16
@@ -884,6 +1262,14 @@ def gated_norm_quant(
         return q, sf
     ng = H // 64
     kt = H // 64
+    if v2:
+        n_main = triton.cdiv(T * ng, GNORM_Q2_XBLOCK)
+        _gnorm_q2_kernel[(n_main + _round128(T) - T,)](
+            x, z, weight, gs, q, sf, T, NG=ng, EPS=float(eps), XBLOCK=GNORM_Q2_XBLOCK,
+            KT=kt, NKP2=triton.next_power_of_2(kt * 4), num_warps=GNORM_Q2_WARPS,
+            num_stages=1,
+        )  # fmt: skip
+        return q, sf
     n_main = triton.cdiv(T * ng, GNORM_XBLOCK)
     _gnorm_q_kernel[(n_main + _round128(T) - T,)](
         x, z, weight, gs, q, sf, T, NG=ng, EPS=float(eps), XBLOCK=GNORM_XBLOCK,
@@ -904,6 +1290,60 @@ def _gnorm_q_fake(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return _relu2_q_fake(x, gs)
 
+
+_CHK_KINDS = SMK_KINDS + ("mid",)  # VLLM_NM4_SMK_CHECK's counters (mid: VLLM_NM4_SMX_MID)
+
+
+class _SmkCheck:
+    """VLLM_NM4_SMK_CHECK: per kernel kind, calls and differing output bytes
+    (new kernel vs the fold's kernel on the same inputs), counted on the device
+    in eager calls (row 0) and in captured CUDA graphs (row 1, every replay)."""
+
+    def __init__(self) -> None:
+        self.cnt: torch.Tensor | None = None
+        if SMK_CHECK:
+            import atexit
+
+            atexit.register(self.report)
+        self.mid = _SMX_MID_NAME
+
+    def add(self, kind: str, pairs: list) -> None:
+        dev = pairs[0][0].device
+        if self.cnt is None:
+            self.cnt = torch.zeros(2, 2 * len(_CHK_KINDS), dtype=torch.int64, device=dev)
+        row = 1 if torch.cuda.is_current_stream_capturing() else 0
+        k = _CHK_KINDS.index(kind)
+        self.cnt[row, 2 * k] += 1
+        for a, b in pairs:
+            if a.shape != b.shape or a.dtype != b.dtype:
+                self.cnt[row, 2 * k + 1] += 1 << 40
+            elif a.numel() > 0:
+                d = a.contiguous().view(torch.uint8) != b.contiguous().view(torch.uint8)
+                self.cnt[row, 2 * k + 1] += d.sum()
+
+    def report(self) -> None:
+        import json
+
+        rec: dict[str, Any] = {
+            "rank": os.environ.get("RANK", "?"),
+            "pid": os.getpid(),
+            "smk": sorted(SMK),
+            "mid": self.mid,
+        }
+        try:
+            if self.cnt is not None:
+                torch.cuda.synchronize(self.cnt.device)
+                c = self.cnt.tolist()
+                for r, name in ((0, "eager"), (1, "graph")):
+                    for i, kd in enumerate(_CHK_KINDS):
+                        rec[f"{name}_{kd}_calls"] = c[r][2 * i]
+                        rec[f"{name}_{kd}_bad"] = c[r][2 * i + 1]
+        except Exception as ex:  # pragma: no cover - report only
+            rec["error"] = repr(ex)[:200]
+        print("[smk-check] " + json.dumps(rec, sort_keys=True), flush=True)
+
+
+_smk_check = _SmkCheck()
 
 _OPS_REGISTERED = False
 
@@ -1037,10 +1477,14 @@ class _SpecQ(NamedTuple):
 
 def prepare(model, vllm_config) -> None:
     """Per-layer fold eligibility, decided outside tracing (model init). The fc1
-    prequant needs the synchronous begin op (the routed input is consumed
-    inside it): not with DP, whose all-gather transport routes on a side
-    stream."""
+    prequant is consumed inside the begin op; with DP the all-gather transport
+    routes on a side stream, which takes it only with VLLM_NM4_FC1Q8_DP (the
+    runner keeps the FP8 read alive until the compute stream waits for that
+    route, internal notes)."""
+    import vllm.envs as envs
+
     dp = vllm_config.parallel_config.data_parallel_size
+    fc1_dp_ok = dp == 1 or bool(envs.VLLM_NM4_FC1Q8_DP)
     for layer in model.layers:
         layer._rq_in_nvfp4 = False  # the layer's input read feeds an NVFP4 GEMM
         layer._rq_fc1_fp8 = False  # its routed read also goes FP8 to the latent fc1
@@ -1056,7 +1500,7 @@ def prepare(model, vllm_config) -> None:
             moe = layer.moe
             layer._rq_fc1_fp8 = (
                 enabled("fc1_q8")
-                and dp == 1
+                and fc1_dp_ok
                 and fp8_static_input_ok(moe.fc1_latent_proj)
             )
             shared = moe.shared_experts

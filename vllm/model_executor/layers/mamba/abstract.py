@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from abc import abstractmethod
 from collections.abc import Iterable
 from math import lcm, prod
@@ -7,6 +8,7 @@ from math import lcm, prod
 import torch
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
@@ -15,6 +17,8 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
+
+logger = init_logger(__name__)
 
 
 class MambaBase(AttentionLayerBase):
@@ -112,8 +116,76 @@ class MambaBase(AttentionLayerBase):
         return get_mamba_attn_backend(self.mamba_type)
 
 
+def gdp_frv_slots_enabled() -> bool:
+    """VLLM_NM4_GDP_FRV_SLOTS=2 (default off; FRV's capacity stage): FRV's 2 GDP
+    state slots per request.
+
+    Under FRV (VLLM_NM4_GDP_FRV=1, models/nemotron_shortcut/nvidia/gdp_frv.py)
+    the GDP verify reads and writes two state slots per request: spec column 0
+    (the snapshot after the window's first token) and spec column 1 (the draft
+    tokens' update records); its align-mode boundary copies (gdp_frv_align.py)
+    touch the running column and the one after it. So each request needs 1
+    draft-state block per Mamba group instead of num_speculative_tokens.
+    Unset, "", "0" or "off" = off (every path as before); "2" = on; anything
+    else raises."""
+    value = os.environ.get("VLLM_NM4_GDP_FRV_SLOTS", "")
+    if value in ("", "0", "off"):
+        return False
+    if value != "2":
+        raise ValueError(
+            f"VLLM_NM4_GDP_FRV_SLOTS={value!r}: only 2 (FRV's two GDP state "
+            "slots per request) is supported; unset it for the default"
+        )
+    return True
+
+
+def _check_gdp_frv_slots(vllm_config: VllmConfig) -> None:
+    """Refuse VLLM_NM4_GDP_FRV_SLOTS=2 unless every Mamba state is an FRV GDP
+    verify's: FRV on with its exact CUDA verify, a draft window, no ReplaySSM,
+    and (once the model's layers are registered) every Mamba layer a GDP mixer.
+    Any other kernel would read draft-token slots that are no longer reserved."""
+    frv = os.environ.get("VLLM_NM4_GDP_FRV", "") not in ("", "0", "off")
+    recur = os.environ.get("VLLM_NM4_GDP_RECUR", "").partition(":")[0]
+    problems = []
+    if not frv:
+        problems.append("VLLM_NM4_GDP_FRV is off")
+    if recur != "cuda":
+        problems.append(f"VLLM_NM4_GDP_RECUR is {recur!r}, not 'cuda'")
+    if vllm_config.num_speculative_tokens < 1:
+        problems.append("no speculative tokens (FRV verifies a draft window)")
+    if vllm_config.cache_config.use_replayssm:
+        problems.append("ReplaySSM is on")
+    others = sorted(
+        {
+            type(layer).__name__
+            for layer in get_layers_from_vllm_config(
+                vllm_config,
+                MambaBase,  # type: ignore[type-abstract]
+            ).values()
+        }
+        - {"NemotronShortcutGDPMixer"}
+    )
+    if others:
+        problems.append(f"Mamba layers other than the GDP mixer: {others}")
+    if problems:
+        raise ValueError(
+            "VLLM_NM4_GDP_FRV_SLOTS=2 needs FRV's GDP verify on every Mamba "
+            "state: " + "; ".join(problems)
+        )
+
+
 def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     """State blocks each request reserves for draft tokens."""
+    # VLLM_NM4_GDP_FRV_SLOTS=2: FRV keeps a snapshot and the draft records in
+    # two slots, so one draft-state block (refused unless FRV owns every state).
+    if gdp_frv_slots_enabled():
+        _check_gdp_frv_slots(vllm_config)
+        logger.info_once(
+            "VLLM_NM4_GDP_FRV_SLOTS=2: FRV's 2 GDP state slots per request (1 "
+            "draft-state block per Mamba group instead of %d)",
+            vllm_config.num_speculative_tokens,
+        )
+        return 1
     # ReplaySSM verifies the whole window off one checkpoint, so it never
     # writes the baseline's per-draft-token state slots.
     if vllm_config.cache_config.use_replayssm:

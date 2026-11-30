@@ -1090,7 +1090,7 @@ if has_flashinfer():
             and not use_8x4_sf_layout
             and envs.VLLM_NM4_FP4_TACTICS
         ):
-            from vllm.model_executor.kernels.linear.nvfp4.nm4_fp4_tactics import (
+            from vllm.models.nemotron_shortcut.nvidia.fp4_tactics import (
                 maybe_mm_fp4_table,
             )
 

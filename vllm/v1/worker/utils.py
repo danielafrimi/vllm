@@ -271,6 +271,9 @@ class AttentionGroup:
     # otherwise it stays 0 and the kernel blocks per block are used.
     kernel_block_size: int | None = None
     kernel_block_stride: int = 0
+    # Packed caches with several head slots per page (NVFP4 K/V) are split
+    # into whole kernel pages (_map_head_slot_pages).
+    kernel_head_slot_pages: bool = False
     # Persistent per ubatch: CUDA graphs capture the mapped block table.
     kernel_block_table: torch.Tensor | None = None
     kernel_block_offsets: torch.Tensor | None = None
@@ -394,6 +397,16 @@ class AttentionGroup:
         kernel_rows = spec.get_num_kernel_states(self.kernel_block_size)
         if kv_cache.shape[-2] == kernel_rows:
             return kv_cache
+        if (
+            kv_cache.shape[1] != 1
+            and self.backend.writes_kernel_block_slots
+            and spec.tokens_per_state <= 1
+        ):
+            from vllm.models.nemotron_shortcut.nvidia.sdsa.block_outer import (
+                _map_head_slot_pages,
+            )
+
+            return _map_head_slot_pages(self, kv_cache, kernel_rows)
         # A padded page spreads its kernel blocks evenly.
         row_bytes = spec.num_heads * spec.state_content_size_bytes
         page_stride = (
@@ -403,10 +416,15 @@ class AttentionGroup:
             // (spec.num_states * row_bytes)
         )
         # Token and pooled caches are written through manager-block slot
-        # mappings unless self-addressed, so only those and compressed caches
-        # (written from their block table) can be mapped.
+        # mappings unless self-addressed or their backend writes kernel-block
+        # slots, so only those and compressed caches (written from their block
+        # table) can be mapped.
         if (
-            (spec.tokens_per_state <= 1 and spec.uses_slot_mapping)
+            (
+                spec.tokens_per_state <= 1
+                and spec.uses_slot_mapping
+                and not self.backend.writes_kernel_block_slots
+            )
             or kv_cache.shape[1] != 1
             or kv_cache.stride(0) % page_stride
         ):
@@ -435,6 +453,21 @@ class AttentionGroup:
         """Views a packed cache in kernel blocks as manager blocks."""
         assert self.kernel_block_stride
         spec = self.kv_cache_spec
+        if self.kernel_head_slot_pages:
+            # Whole kernel pages side by side: the manager page as plain rows.
+            heads, rows, width = kv_cache.shape[1:]
+            pages = spec.page_size_bytes // (
+                heads * rows * width * kv_cache.element_size()
+            )
+            return kv_cache.as_strided(
+                (num_blocks, 1, pages * heads * rows, width),
+                (
+                    kv_cache.stride(0) * self.kernel_block_stride,
+                    pages * heads * rows * width,
+                    width,
+                    1,
+                ),
+            )
         rows = cdiv(
             spec.page_size_bytes, spec.num_heads * spec.state_content_size_bytes
         )

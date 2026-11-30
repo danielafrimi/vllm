@@ -19,8 +19,9 @@ from vllm import ir
 from vllm.config.parallel import ParallelConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
-from vllm.model_executor.layers.fused_moe.router.fused_logit_bias_topk import (
+from vllm.models.nemotron_shortcut.nvidia.moe.fused_topk import (
     fused_logit_bias_topk,
+    nm4_moe_pad_rows,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -181,7 +182,9 @@ class NemotronShortcutMoE(nn.Module):
         topk: int,
         renormalize: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select `topk(logits + bias)`; weight by the unbiased sigmoid scores."""
+        """Select `topk(logits + bias)`; weight by the unbiased sigmoid scores.
+        VLLM_NM4_MOE_MASK_PAD: padding rows get id -1 and weight 0."""
+        pad = nm4_moe_pad_rows(gating_output.shape[0])
         if self.fused_topk:
             logger.info_once(
                 "Nemotron Shortcut MoE: fused logit-space router top-k "
@@ -199,6 +202,7 @@ class NemotronShortcutMoE(nn.Module):
                 sorted_ids=False,
                 routed_scaling_factor=self.routed_scaling_factor,
                 indices_dtype=torch.int32,
+                is_padding=pad,
             )
         logits = gating_output.float()
         topk_ids = torch.topk(
@@ -212,7 +216,11 @@ class NemotronShortcutMoE(nn.Module):
             topk_weights = topk_weights / (
                 topk_weights.sum(dim=-1, keepdim=True) + 1e-20
             )
-        return topk_weights * self.routed_scaling_factor, topk_ids
+        topk_weights = topk_weights * self.routed_scaling_factor
+        if pad is not None:
+            topk_weights = topk_weights.masked_fill(pad.unsqueeze(1), 0.0)
+            topk_ids = topk_ids.masked_fill(pad.unsqueeze(1), -1)
+        return topk_weights, topk_ids
 
     def begin_staged(
         self,

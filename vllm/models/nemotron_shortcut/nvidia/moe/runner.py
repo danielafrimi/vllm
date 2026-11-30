@@ -14,6 +14,7 @@ the caller's shared experts run; the experts stage and the finish wait for
 it. The collectives, kernels and results are those of the synchronous path.
 """
 
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cached_property
@@ -23,6 +24,10 @@ import torch
 
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.logger import init_logger
+from vllm.models.nemotron_shortcut.nvidia.moe.fused_topk import (
+    NM4_MOE_MASK_PAD,
+    nm4_moe_pad_rows,
+)
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
     MoEPrepareAndFinalizeNaiveDPEPModular,
@@ -32,6 +37,8 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     _resolve_layer_name,
     get_layer_from_name,
 )
+from vllm.models.nemotron_shortcut.nvidia import sidechain as _sidechain
+from vllm.models.nemotron_shortcut.nvidia.moe import mask_check
 from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
     DispatchedTokens,
     combine_tokens,
@@ -58,6 +65,63 @@ logger = init_logger(__name__)
 
 _T = TypeVar("_T")
 
+# VLLM_NM4_FC1Q8_DP (a vLLM env var: part of the compile key): with DP's
+# side-stream route, the prequantized routed read (VLLM_NM4_RQ=fc1_q8) is
+# consumed there and passed on to the experts op, which keeps it alive until
+# the compute stream has waited for the route (as the routing inputs).
+_FC1Q8_DP = os.environ.get("VLLM_NM4_FC1Q8_DP", "0").lower() in ("1", "true")
+# Test only (not a vLLM env var; inside the opaque begin op): every route that
+# takes the prequantized read also runs the latent fc1 on the bf16 read (its
+# own quant + GEMM) and counts differing output elements on the device, eager
+# (row 0) and in captured CUDA graphs (row 1, every replay); one
+# "[fc1q8-check] {json}" line per process at exit.
+_FC1Q8_CHECK = os.environ.get("VLLM_NM4_FC1Q8_CHECK", "0") == "1"
+
+
+class _Fc1q8Check:
+    def __init__(self) -> None:
+        self.cnt: torch.Tensor | None = None
+        if _FC1Q8_CHECK:
+            import atexit
+
+            atexit.register(self.report)
+
+    def add(self, new: torch.Tensor, ref: torch.Tensor, side: bool) -> None:
+        capturing = torch.cuda.is_current_stream_capturing()
+        if self.cnt is None:
+            if capturing:
+                return  # allocated by the first eager (warm-up) call
+            self.cnt = torch.zeros(2, 4, dtype=torch.int64, device=new.device)
+        row = 1 if capturing else 0
+        self.cnt[row, 0] += 1
+        self.cnt[row, 3] += int(side)
+        if new.shape != ref.shape or new.dtype != ref.dtype:
+            self.cnt[row, 1] += 1 << 40
+        elif new.numel() > 0:
+            d = new.contiguous().view(torch.uint8) != ref.contiguous().view(torch.uint8)
+            self.cnt[row, 1] += d.sum()
+            self.cnt[row, 2] += new.shape[0]
+
+    def report(self) -> None:
+        import json
+
+        rec: dict = {"rank": os.environ.get("RANK", "?"), "pid": os.getpid()}
+        try:
+            if self.cnt is not None:
+                torch.cuda.synchronize(self.cnt.device)
+                c = self.cnt.tolist()
+                for r, name in ((0, "eager"), (1, "graph")):
+                    rec[f"{name}_calls"] = c[r][0]
+                    rec[f"{name}_bad"] = c[r][1]
+                    rec[f"{name}_rows"] = c[r][2]
+                    rec[f"{name}_side"] = c[r][3]
+        except Exception as ex:  # pragma: no cover - report only
+            rec["error"] = repr(ex)[:200]
+        print("[fc1q8-check] " + json.dumps(rec, sort_keys=True), flush=True)
+
+
+_fc1q8_check = _Fc1q8Check()
+
 
 @dataclass
 class _Routed:
@@ -72,6 +136,8 @@ class _Routed:
     tokens: DispatchedTokens | None = None
     # Whether the compute stream has yet to wait for that dispatch.
     dispatch_pending: bool = False
+    # VLLM_NM4_MOE_MASK_PAD_CHECK: the unmasked routing, all-gathered.
+    check: "mask_check.RouteCheck | None" = None
 
 
 @dataclass
@@ -97,10 +163,19 @@ class StagedDispatch(NamedTuple):
     dependency: torch.Tensor
     hidden_states: torch.Tensor
     router_logits: torch.Tensor
+    # VLLM_NM4_FC1Q8_DP: the prequantized routed read, kept for the experts op.
+    fc1_input_fp8: torch.Tensor | None = None
 
 
 # One per device, shared by all layers, so their collectives keep their order.
 _side_streams: dict[torch.device, torch.cuda.Stream] = {}
+
+
+def _side_stream(device: torch.device) -> torch.cuda.Stream:
+    side = _side_streams.get(device)
+    if side is None:
+        side = _side_streams[device] = torch.cuda.Stream(device)
+    return side
 
 
 def _launch_on_side_stream(
@@ -114,9 +189,7 @@ def _launch_on_side_stream(
     stream waits for `done`, which keeps this safe under CUDA graph capture
     (no `record_stream`).
     """
-    side = _side_streams.get(device)
-    if side is None:
-        side = _side_streams[device] = torch.cuda.Stream(device)
+    side = _side_stream(device)
     done.record(current_stream())
     side.wait_event(done)
     with torch.cuda.stream(side):
@@ -150,6 +223,12 @@ class NemotronShortcutMoERunner(MoERunner):
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
+        # VLLM_NM4_SIDECHAIN_EAGER: routing inputs whose side chain a piecewise
+        # capture left for the mixer's eager op (sidechain.py), with the
+        # prequantized routed read (VLLM_NM4_FC1Q8_DP) when there is one.
+        self._deferred: list[
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None
+        ] = [None] * slots
 
     def _op_layer_name(self) -> _LayerNameType:
         # Always the real name: the shared "from_forward_context" counter
@@ -206,7 +285,8 @@ class NemotronShortcutMoERunner(MoERunner):
             dependency = torch.ops.vllm.nemotron_shortcut_moe_begin_q(
                 hidden_states, fc1_input_fp8, router_logits, self._op_layer_name()
             )
-        return StagedDispatch(dependency, hidden_states, router_logits)
+        keep = fc1_input_fp8 if _FC1Q8_DP else None
+        return StagedDispatch(dependency, hidden_states, router_logits, keep)
 
     def receive_staged(
         self, dispatch: StagedDispatch, projections: Sequence[torch.Tensor]
@@ -221,13 +301,25 @@ class NemotronShortcutMoERunner(MoERunner):
             dispatch.dependency, list(projections), self._op_layer_name()
         )
         return StagedDispatch(
-            dependency, dispatch.hidden_states, dispatch.router_logits
+            dependency,
+            dispatch.hidden_states,
+            dispatch.router_logits,
+            dispatch.fc1_input_fp8,
         )
 
     def run_staged_experts(
         self, dispatch: StagedDispatch, current_path_output: torch.Tensor
     ) -> torch.Tensor:
         """Run the routed experts after `current_path_output` is computed."""
+        if dispatch.fc1_input_fp8 is not None:
+            return torch.ops.vllm.nemotron_shortcut_moe_experts_q(
+                dispatch.dependency,
+                current_path_output,
+                dispatch.hidden_states,
+                dispatch.fc1_input_fp8,
+                dispatch.router_logits,
+                self._op_layer_name(),
+            )
         return torch.ops.vllm.nemotron_shortcut_moe_experts(
             dispatch.dependency,
             current_path_output,
@@ -322,19 +414,44 @@ class NemotronShortcutMoERunner(MoERunner):
         fc1_input_fp8: torch.Tensor | None = None,
     ) -> torch.Tensor:
         slot = self._slot
-        if self._routed[slot] is not None or self._combined[slot] is not None:
+        if (
+            self._routed[slot] is not None
+            or self._combined[slot] is not None
+            or self._deferred[slot] is not None
+        ):
             raise RuntimeError(f"{self.layer_name}: a staged forward is pending")
         if self.overlaps_transport:
-            assert fc1_input_fp8 is None, "fc1 prequant needs the synchronous route"
+            assert fc1_input_fp8 is None or _FC1Q8_DP, (
+                "fc1 prequant needs the synchronous route (or VLLM_NM4_FC1Q8_DP)"
+            )
             logger.info_once(
                 "Nemotron Shortcut MoE: all-gather and reduce-scatter run on a "
                 "side stream, overlapped with the mixer and the shared experts"
             )
-            # The mixer reads neither the routing nor the dispatch.
+            if fc1_input_fp8 is not None:
+                logger.info_once(
+                    "VLLM_NM4_FC1Q8_DP: the side-stream route takes the "
+                    "prequantized routed read (fc1_q8)"
+                )
+            if (
+                _sidechain.ON
+                and _sidechain.block_prefix(self.layer_name) is not None
+                and _capturing_graph_piece()
+            ):
+                # Left out of this piece: the mixer's eager op runs it (receive).
+                self._deferred[slot] = (hidden_states, router_logits, fc1_input_fp8)
+                return hidden_states.new_empty(0)
+            # The mixer reads neither the routing nor the dispatch. The
+            # prequantized read (if any) stays referenced by the experts op.
             routed = _launch_on_side_stream(
                 hidden_states.device,
                 self._dispatch_done,
-                lambda: self._route(hidden_states, router_logits, dispatch=True),
+                lambda: self._route(
+                    hidden_states,
+                    router_logits,
+                    dispatch=True,
+                    fc1_input_fp8=fc1_input_fp8,
+                ),
             )
             routed.dispatch_pending = True
         else:
@@ -382,6 +499,9 @@ class NemotronShortcutMoERunner(MoERunner):
             hidden_states = self._prequantized_input_transform(
                 block_input, fc1_input_fp8
             )
+            if _FC1Q8_CHECK:
+                ref, _ = self.apply_routed_input_transform(block_input)
+                _fc1q8_check.add(hidden_states, ref, dispatch)
         # The block input sizes the final output: the transform returns to it.
         hidden_states, pre_trunc, post_trunc = self._maybe_pad_hidden_states(
             block_input, hidden_states
@@ -405,12 +525,65 @@ class NemotronShortcutMoERunner(MoERunner):
                 tokens = dispatch_tokens(
                     kernel, self.routed_experts, hidden_states, topk_weights, topk_ids
                 )
+            check = None
+            if NM4_MOE_MASK_PAD:
+                pad = nm4_moe_pad_rows(topk_ids.shape[0])
+                if pad is not None:
+                    logger.info_once(
+                        "VLLM_NM4_MOE_MASK_PAD: DP / CUDA-graph padding rows are "
+                        "routed to no expert (id -1, weight 0)"
+                    )
+                    if mask_check.CHECK and dispatch:
+                        check = mask_check.on_route(
+                            self, hidden_states, router_logits, topk_weights,
+                            topk_ids, pad,
+                        )
         return _Routed(
-            hidden_states, topk_weights, topk_ids, pre_trunc, post_trunc, tokens
+            hidden_states, topk_weights, topk_ids, pre_trunc, post_trunc, tokens,
+            check=check,
         )
 
+    def _capture_side_chain(
+        self, slot: int
+    ) -> tuple[torch.cuda.CUDAGraph, torch.cuda.Stream]:
+        """Capture the deferred chain (routing, latent down-projection, dispatch) as
+        a graph on the side stream; its outputs feed this forward's experts stage,
+        which the next piece captures with their addresses."""
+        deferred = self._deferred[slot]
+        assert deferred is not None
+        self._deferred[slot] = None
+        hidden_states, router_logits, fc1_input_fp8 = deferred
+        side = _side_stream(hidden_states.device)
+        graph, routed = _sidechain.capture_graph(
+            side,
+            lambda: self._route(
+                hidden_states,
+                router_logits,
+                dispatch=True,
+                fc1_input_fp8=fc1_input_fp8,
+            ),
+        )
+        # Joined by the eager op before the next piece starts.
+        routed.dispatch_pending = False
+        self._routed[slot] = routed
+        return graph, side
+
     def _receive_impl(self) -> None:
-        routed = self._routed[self._slot]
+        slot = self._slot
+        deferred = self._deferred[slot]
+        if deferred is not None and _capturing_graph_piece():
+            # The block's mixer op comes next: it captures the chain as a graph of
+            # its own and replays it beside itself (sidechain.region).
+            hidden_states = deferred[0]
+            _sidechain.arm(
+                hidden_states.device,
+                _sidechain.block_prefix(self.layer_name),
+                hidden_states.shape[0],
+                lambda: self._capture_side_chain(slot),
+                lambda: None,
+            )
+            return
+        routed = self._routed[slot]
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
         if routed.dispatch_pending and _capturing_graph_piece():
@@ -419,6 +592,26 @@ class NemotronShortcutMoERunner(MoERunner):
 
     def _experts_impl(self, dependency: torch.Tensor) -> torch.Tensor:
         slot = self._slot
+        if self._deferred[slot] is not None:
+            # No eager op took the chain (no mixer between the stages, or no hooked
+            # op): run it here, in this piece, as begin_staged would have.
+            hidden_states, router_logits, fc1_input_fp8 = self._deferred[slot]
+            self._deferred[slot] = None
+            _sidechain.disarm(
+                hidden_states.device, _sidechain.block_prefix(self.layer_name)
+            )
+            routed = _launch_on_side_stream(
+                hidden_states.device,
+                self._dispatch_done,
+                lambda: self._route(
+                    hidden_states,
+                    router_logits,
+                    dispatch=True,
+                    fc1_input_fp8=fc1_input_fp8,
+                ),
+            )
+            routed.dispatch_pending = True
+            self._routed[slot] = routed
         routed = self._routed[slot]
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
@@ -455,6 +648,11 @@ class NemotronShortcutMoERunner(MoERunner):
         fused_output = run_experts(
             kernel, self.routed_experts, tokens, self.routed_experts.activation
         )
+        if routed.check is not None:
+            mask_check.on_experts(
+                kernel.fused_experts, self.routed_experts, tokens, fused_output,
+                routed.check,
+            )
         output = fused_output.new_empty(tokens.output_shape)
         # The caller's shared experts overlap the reduce-scatter.
         _launch_on_side_stream(
@@ -552,6 +750,30 @@ def _begin_q_fake(
     layer_name: _LayerNameType,
 ) -> torch.Tensor:
     return hidden_states.new_empty(0)
+
+
+def _experts_q(
+    dependency: torch.Tensor,
+    current_path_output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    fc1_input_fp8: torch.Tensor,
+    router_logits: torch.Tensor,
+    layer_name: _LayerNameType,
+) -> torch.Tensor:
+    # _experts with the prequantized routed read as one more keep-alive input
+    # (VLLM_NM4_FC1Q8_DP: the side-stream route reads it).
+    return _runner(layer_name)._experts_impl(dependency)
+
+
+def _experts_q_fake(
+    dependency: torch.Tensor,
+    current_path_output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    fc1_input_fp8: torch.Tensor,
+    router_logits: torch.Tensor,
+    layer_name: _LayerNameType,
+) -> torch.Tensor:
+    return torch.empty_like(dependency)
 
 
 def _receive(
@@ -694,6 +916,11 @@ direct_register_custom_op(
     op_name="nemotron_shortcut_moe_experts",
     op_func=_experts,
     fake_impl=_experts_fake,
+)
+direct_register_custom_op(
+    op_name="nemotron_shortcut_moe_experts_q",
+    op_func=_experts_q,
+    fake_impl=_experts_q_fake,
 )
 direct_register_custom_op(
     op_name="nemotron_shortcut_moe_finish",

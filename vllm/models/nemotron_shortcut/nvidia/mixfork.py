@@ -20,6 +20,14 @@ Environment:
                           verify fills the idle SMs; "decode": the verify on the side stream.
   VLLM_NM4_MIXFORK_PRIO   side stream priority (default -1 for "prefill", 0 for "decode";
                           lower is higher; the compute stream is at the lowest, 0).
+  VLLM_NM4_MIXFORK_LATE   "1": late fork. The decode branch's conv update runs on the
+                          compute stream before the fork (run_pair's head_fn), so it no
+                          longer shares the GPU with the prefill branch's front end; the
+                          rest of the verify and the prefill branch then run concurrently
+                          as before. Same kernels, arguments, rows and state slots; only the
+                          issue order changes. Read once at import, which logs one
+                          startup line; it acts inside the GDP op only (no traced code
+                          changes).
   VLLM_NM4_MIXFORK_CHECK  "1": check every forked call bitwise against today's serial order
                           on the same inputs and state slots (test only: about 3x the GDP
                           time); counts print as ``[mixfork-check]`` lines per rank, at exit
@@ -38,6 +46,7 @@ Environment:
 """
 
 import atexit
+import functools
 import os
 import random
 from collections.abc import Callable
@@ -53,6 +62,12 @@ SIDE = os.environ.get("VLLM_NM4_MIXFORK_SIDE", "prefill")
 if SIDE not in ("prefill", "decode"):
     raise ValueError(f"VLLM_NM4_MIXFORK_SIDE must be prefill or decode, not {SIDE!r}")
 PRIO = int(os.environ.get("VLLM_NM4_MIXFORK_PRIO", "-1" if SIDE == "prefill" else "0"))
+LATE = os.environ.get("VLLM_NM4_MIXFORK_LATE", "0") == "1"
+if LATE:
+    logger.info(
+        "Late GDP fork on (VLLM_NM4_MIXFORK_LATE=1): a mixed step that forks the GDP "
+        "mixer runs the decode rows' conv update before the fork"
+    )
 CHECK = GDP and os.environ.get("VLLM_NM4_MIXFORK_CHECK", "0") == "1"
 FUZZ = int(os.environ.get("VLLM_NM4_MIXFORK_FUZZ", "0")) if CHECK else 0
 AA = int(os.environ.get("VLLM_NM4_MIXFORK_CHECK_AA", "4") or "0") if CHECK else 0
@@ -76,6 +91,8 @@ _streams: dict[torch.device, torch.cuda.Stream] = {}
 # within one call, and a wait binds the record made before it (CUDA semantics, eager
 # and in stream capture), so reuse only saves the host two event creations per call.
 _events: dict[torch.device, tuple[torch.cuda.Event, torch.cuda.Event]] = {}
+# Whether the last run_pair call ran a head before its fork (read by checked()).
+_late_last = [False]
 
 
 def _side_stream(device: torch.device) -> torch.cuda.Stream:
@@ -97,6 +114,7 @@ def run_pair(
     device: torch.device,
     fuzz: tuple[str, int] | None = None,
     timing: list | None = None,
+    head_fn: Callable[[], object] | None = None,
 ) -> tuple[object, object]:
     """Run the decode and the prefill branch concurrently; return (decode, prefill).
 
@@ -104,8 +122,21 @@ def run_pair(
     the caller until after the join, and the side stream does nothing that is not
     behind a fork, so no allocator block changes hands between the streams while in use.
     Works eagerly and inside a CUDA graph capture (fork and join become graph edges).
+
+    head_fn (late fork): the head of the decode branch, run on the compute stream
+    before the fork; its result is passed to decode_fn as its argument (decode_fn
+    takes none without a head). The head's outputs are made before the fork and stay
+    referenced through decode_fn until after the join.
     """
     main = torch.cuda.current_stream(device)
+    _late_last[0] = head_fn is not None
+    if head_fn is not None:
+        logger.info_once(
+            "GDP mixed-step fork, late (VLLM_NM4_MIXFORK_LATE=1): the decode branch's "
+            "conv update runs before the fork"
+        )
+        head_out = head_fn()
+        decode_fn = functools.partial(decode_fn, head_out)
     side = _side_stream(device)
     events = _events.get(device)
     if events is None:
@@ -152,6 +183,7 @@ _NAMES = (
     "slots",
     "aa_calls",
     "aa_bad",
+    "late_calls",
 )
 
 
@@ -164,7 +196,7 @@ def _report() -> None:
             v = {"error": repr(e)[:200]}
         print(
             f"[mixfork-check] rank_device {device} pid {os.getpid()} side {SIDE} "
-            f"prio {PRIO} fuzz {FUZZ} {v} "
+            f"prio {PRIO} fuzz {FUZZ} late {int(LATE)} {v} "
             f"order {dict(_host)}",
             flush=True,
         )
@@ -233,7 +265,8 @@ def checked(
     """Today's serial order on copies of the inputs, then the state slots restored, then
     the fork on the real tensors; output rows and state slots compared bit for bit on
     the GPU (graph-safe: no host sync while capturing). Every AA-th call runs the serial
-    order in place of the fork (A/A control: the bar on today's path)."""
+    order in place of the fork (A/A control: the bar on today's path). late_calls counts
+    the forked calls that ran the late fork's head (VLLM_NM4_MIXFORK_LATE)."""
     device = core_out.device
     count = _count(device)
     capturing = torch.cuda.is_current_stream_capturing()
@@ -262,9 +295,12 @@ def checked(
         fuzz = (random.choice(("side", "main")), random.randint(0, FUZZ))
         _host["fuzz_" + fuzz[0]] += 1
     timing: list | None = None if capturing else []
+    _late_last[0] = False
     forward(mixed_vkq, b, a, core_out, _fork=True, _fuzz=fuzz, _timing=timing)
     n = metadata.num_actual_tokens
     count[0 if not capturing else 1] += 1
+    if _late_last[0]:
+        count[8] += 1
     count[2] += _ne(core_out[:n], ref_out[:n])
     count[3] += _ne(conv_state[idx], ref_conv)
     count[4] += _ne(ssm_state[idx], ref_ssm)

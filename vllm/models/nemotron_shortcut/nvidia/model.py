@@ -69,6 +69,7 @@ from .sdsa import (
     SdsaKVCacheGrouping,
     allocate_sdsa_buffers,
     get_sdsa_config,
+    packed_sdsa_block_size,
 )
 
 logger = init_logger(__name__)
@@ -903,6 +904,19 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+
+    @classmethod
+    def get_packed_hybrid_block_size(
+        cls,
+        vllm_config: VllmConfig,
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
+        alignment: int,
+    ) -> int | None:
+        # Block-outer rows of SDSA pages hold several GDP states each.
+        return packed_sdsa_block_size(
+            vllm_config, attn_page_size_1_token, mamba_page_size, alignment
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = load_nemotron_shortcut_weights(

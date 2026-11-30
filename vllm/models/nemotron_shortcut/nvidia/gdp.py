@@ -53,8 +53,10 @@ from vllm.models.nemotron_shortcut.nvidia import gdp_pdl as _gdp_pdl
 from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast as _snv_prefill_fast
 from vllm.models.nemotron_shortcut.nvidia import gdp_series as _gdp_series
 from vllm.models.nemotron_shortcut.nvidia import gdp_splitgather as _gdp_splitgather
+from vllm.models.nemotron_shortcut.nvidia import gdp_state16 as _s16
 from vllm.models.nemotron_shortcut.nvidia import mixfork as _mixfork
 from vllm.models.nemotron_shortcut.nvidia import resid_quant as _rq
+from vllm.models.nemotron_shortcut.nvidia import sidechain as _sidechain
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     CAKE_FAST,
     GATES_FAST,
@@ -85,12 +87,23 @@ def gdp_state_dtype(
     mamba_cache_dtype: MambaDType,
     mamba_ssm_cache_dtype: MambaDType = "auto",
 ) -> tuple[torch.dtype, torch.dtype]:
-    """The GDP kernels read and write the recurrent state in float32."""
+    """The GDP kernels compute in float32 and keep the recurrent state in
+    float32, or in float16 (FP16 GDP state, gdp_state16.py: widened on load,
+    rounded at every store) when the MTP verify runs the CUDA recurrence
+    (VLLM_NM4_GDP_RECUR=cuda / cudaftz / cudafast)."""
     conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
+    if mamba_ssm_cache_dtype == "float16":
+        if _GDP_RECUR.partition(":")[0] not in ("cuda", "cudaftz", "cudafast"):
+            raise ValueError(
+                "Gated DeltaProduct float16 recurrent state needs the CUDA "
+                "recurrence (VLLM_NM4_GDP_RECUR=cuda); got "
+                f"VLLM_NM4_GDP_RECUR={_GDP_RECUR!r}"
+            )
+        return (conv_state_dtype, torch.float16)
     if mamba_ssm_cache_dtype not in ("auto", "float32"):
         raise ValueError(
-            "Gated DeltaProduct recurrent state supports only auto and "
-            f"float32; got {mamba_ssm_cache_dtype}"
+            "Gated DeltaProduct recurrent state supports only auto, float32 "
+            f"and float16; got {mamba_ssm_cache_dtype}"
         )
     return (conv_state_dtype, torch.float32)
 
@@ -369,6 +382,15 @@ _GDP_TRITON_WARM: set = set()  # (width, kernel config) compiled outside a captu
 # own (no Gluon conv fusion). Read once at import: it acts inside the opaque GDP
 # op only, so the compiled graph and its cache key do not change.
 _GDP_RECUR = os.environ.get("VLLM_NM4_GDP_RECUR", "")
+# VLLM_NM4_GDP_FRV=1 (default off): FRV, the exact verify with
+# factor records (gdp_frv.py). The verify stores one state snapshot (after the
+# window's first token, always accepted) into spec column 0 and the draft
+# tokens' update operands (alpha, normalized k, per-row coefficients) into spec
+# column 1; the next step replays the previous window's num_accepted - 1
+# accepted tokens with the kernel's own FP32 multiply / FMA before its window,
+# so states and outputs are bitwise those of VLLM_NM4_GDP_RECUR=cuda, which it
+# requires. Spec columns 2.. are no longer written.
+_GDP_FRV = os.environ.get("VLLM_NM4_GDP_FRV", "") not in ("", "0", "off")
 _GDP_RECUR_KERNELS: dict[str, Callable[..., tuple[torch.Tensor, torch.Tensor]]] = {}
 # The GDP prefill's value copy and q / k L2 norms in one launch (bit-identical;
 # gdp_splitnorm.py).
@@ -631,6 +653,53 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         self.kv_cache = (torch.tensor([]), torch.tensor([]))
         self.num_spec = vllm_config.num_speculative_tokens
         self.vllm_config = vllm_config
+        if _GDP_FRV and self.num_spec:
+            if (
+                cache_config is not None
+                and cache_config.mamba_ssm_cache_dtype == "float16"
+            ):
+                # FRV's verify, replay and align kernels read and write float32
+                # pool slots only (gdp_frv._check_pool); an FP16 build of them
+                # has not been written or validated yet.
+                raise ValueError(
+                    "VLLM_NM4_GDP_FRV cannot run with the FP16 GDP state "
+                    "(--mamba-ssm-cache-dtype float16): FRV's kernels take float32 "
+                    "GDP states only. Unset VLLM_NM4_GDP_FRV (and "
+                    "VLLM_NM4_GDP_FRV_SLOTS) or use --mamba-ssm-cache-dtype auto."
+                )
+            if _GDP_RECUR.partition(":")[0] != "cuda":
+                raise ValueError(
+                    "VLLM_NM4_GDP_FRV needs VLLM_NM4_GDP_RECUR=cuda (its exact "
+                    f"verify); got {_GDP_RECUR!r}"
+                )
+            from vllm.models.nemotron_shortcut.nvidia import gdp_frv
+
+            if not gdp_frv.frv_supported(self.num_spec + 1):
+                raise ValueError(f"VLLM_NM4_GDP_FRV: window {self.num_spec + 1}")
+            gdp_frv.precompile(
+                self.num_spec + 1, torch.device("cuda", torch.cuda.current_device())
+            )
+        # FP16 GDP state (gdp_state16.py): the pool slots are float16, the
+        # recurrence stays float32; stores round stochastically with the
+        # stochastic-rounding flag (_s16_rounds Philox rounds), else to nearest.
+        self._state16 = (
+            cache_config is not None and cache_config.mamba_ssm_cache_dtype == "float16"
+        )
+        self._s16_rounds = _s16.philox_rounds(vllm_config) if self._state16 else 0
+        self._s16_index = -1
+        self._s16_owner = 0
+        if self._state16:
+            device = torch.device("cuda", torch.cuda.current_device())
+            self._s16_owner = id(vllm_config)
+            self._s16_index = _s16.register_layer(device, self._s16_owner)
+            if self._s16_index == 0:
+                logger.info(
+                    "FP16 GDP state: float16 pool, float32 recurrence, stores %s",
+                    f"with stochastic rounding (Philox-4x32-{self._s16_rounds}, "
+                    "per-layer step seeds)"
+                    if self._s16_rounds
+                    else "rounded to nearest even",
+                )
         if _GDP_RECUR and self.num_spec:
             from vllm.models.nemotron_shortcut.nvidia.gdp_recur import precompile
 
@@ -638,6 +707,19 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 _GDP_RECUR,
                 self.num_spec + 1,
                 torch.device("cuda", torch.cuda.current_device()),
+                state16=self._state16,
+                rounds=self._s16_rounds,
+            )
+        if self._state16 and _GDP_RECUR:
+            from vllm.models.nemotron_shortcut.nvidia.gdp_recur import precompile
+
+            # FP16 non-spec decode rows run the CUDA recurrence at T = 1.
+            precompile(
+                _GDP_RECUR,
+                1,
+                torch.device("cuda", torch.cuda.current_device()),
+                state16=True,
+                rounds=self._s16_rounds,
             )
         # single-pass prefill: export the prefix-cache prefill checkpoint from
         # inside the prompt's final chunk by running the recurrence in two
@@ -800,6 +882,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             else self.kv_cache[0].transpose(-1, -2)
         )
         ssm_state = self.kv_cache[1]
+        if self._s16_rounds and self._s16_index == 0 and _fork is None:
+            # FP16 GDP state: the step's seeds for every GDP layer, on the main
+            # stream before any branch forks (one launch per forward).
+            _s16.refresh(ssm_state.device, self._s16_owner)
         if (
             _fork is None
             and _mixfork.CHECK
@@ -909,7 +995,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
-        def run(part) -> tuple[torch.Tensor | None, torch.Tensor] | None:
+        def run(
+            part, conv_out: torch.Tensor | None = None
+        ) -> tuple[torch.Tensor | None, torch.Tensor] | None:
             token_idx, vkq, b_part, a_part = part
             is_spec = spec_masks is not None and (only_spec or token_idx is not None)
             if is_spec:
@@ -922,6 +1010,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     conv_state,
                     ssm_state,
                     out=core_out if only_spec else out_spec,
+                    conv_out=conv_out,
                 )
             else:
                 if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
@@ -948,12 +1037,28 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         ):
             # A mixed step: the verify (decode rows) and the chunk scan (prefill
             # rows) touch disjoint rows and state slots; run them concurrently.
+            # Late fork (VLLM_NM4_MIXFORK_LATE=1): the decode rows' conv update
+            # runs first, alone on the compute stream, and the fork follows it, so
+            # the conv update no longer shares the GPU with the prefill branch's
+            # front end and that front end overlaps the verify instead.
+            head = None
+            if _mixfork.LATE and self._spec_conv_apart(attn_metadata, parts[0][1]):
+                head = functools.partial(
+                    self._spec_conv,
+                    attn_metadata,
+                    parts[0][1],
+                    conv_weights,
+                    conv_state,
+                    attn_metadata.num_spec_decodes,
+                    self.num_spec + 1,
+                )
             pair = _mixfork.run_pair(
-                lambda: run(parts[0]),
+                lambda conv_out=None: run(parts[0], conv_out),
                 lambda: run(parts[1]),
                 core_out.device,
                 _fuzz,
                 _timing,
+                head_fn=head,
             )
             results = [r for r in pair if r is not None]
         else:
@@ -1063,6 +1168,51 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             l2norm_fwd(query.contiguous()),
         )
 
+    def _spec_conv_apart(
+        self, attn_metadata: GDNAttentionMetadata, mixed_vkq: torch.Tensor
+    ) -> bool:
+        """Whether the verify's conv update is a launch of its own that a caller
+        may run ahead of the rest of the verify (_spec_conv, then
+        _spec_branch(conv_out=...)); False where _spec_branch fuses it into the
+        MTP kernel (the eager Gluon path), which leaves nothing to run ahead."""
+        return not (
+            _GDP_CONV_FUSE
+            and _GDP_TRITON == "1"
+            and not _GDP_RECUR
+            and mixed_vkq.size(0)
+            == attn_metadata.num_spec_decodes * (self.num_spec + 1)
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
+    def _spec_conv(
+        self,
+        attn_metadata: GDNAttentionMetadata,
+        mixed_vkq: torch.Tensor,
+        conv_weights: torch.Tensor,
+        conv_state: torch.Tensor,
+        batch: int,
+        width: int,
+    ) -> torch.Tensor:
+        """The verify's conv update over the spec rows (window `width` = 1 + K
+        tokens per request): reads and writes each request's conv state slot."""
+        spec_indices = attn_metadata.spec_state_indices_tensor
+        num_accepted = attn_metadata.num_accepted_tokens
+        query_start_loc = attn_metadata.spec_query_start_loc
+        assert spec_indices is not None and num_accepted is not None
+        assert query_start_loc is not None
+        return causal_conv1d_update(
+            mixed_vkq,
+            conv_state,
+            conv_weights,
+            None,
+            self.activation,
+            conv_state_indices=spec_indices[:, 0][:batch],
+            num_accepted_tokens=num_accepted,
+            query_start_loc=query_start_loc,
+            max_query_len=width,
+            validate_data=False,
+        )
+
     def _spec_branch(
         self,
         attn_metadata: GDNAttentionMetadata,
@@ -1073,8 +1223,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         conv_state: torch.Tensor,
         ssm_state: torch.Tensor,
         out: torch.Tensor | None = None,
+        conv_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Verify a drafted window; the MTP kernel takes it as T tokens per row."""
+        """Verify a drafted window; the MTP kernel takes it as T tokens per row.
+        `conv_out`: the caller already ran the conv update on these rows
+        (_spec_conv, the late mixed-step fork's head); its output is used as is."""
         gated_delta_product_mtp = self._gdp_decode_kernel()
 
         spec_indices = attn_metadata.spec_state_indices_tensor
@@ -1084,13 +1237,15 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         assert query_start_loc is not None
 
         batch = attn_metadata.num_spec_decodes
-        width = spec_indices.size(-1)
+        # FRV: the window is 1 + K tokens whatever the spec columns hold.
+        width = self.num_spec + 1 if _GDP_FRV else spec_indices.size(-1)
         if (
             _GDP_CONV_FUSE
             and _GDP_TRITON == "1"
             and not _GDP_RECUR
             and mixed_vkq.size(0) == batch * width
             and not torch.cuda.is_current_stream_capturing()
+            and conv_out is None
         ):
             core = self._spec_conv_fused(
                 attn_metadata,
@@ -1106,18 +1261,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
             if core is not None:
                 return core
-        mixed_vkq = causal_conv1d_update(
-            mixed_vkq,
-            conv_state,
-            conv_weights,
-            None,
-            self.activation,
-            conv_state_indices=spec_indices[:, 0][:batch],
-            num_accepted_tokens=num_accepted,
-            query_start_loc=query_start_loc,
-            max_query_len=width,
-            validate_data=False,
+        mixed_vkq = conv_out if conv_out is not None else self._spec_conv(
+            attn_metadata, mixed_vkq, conv_weights, conv_state, batch, width
         )
+        if _GDP_FRV:
+            return self._spec_frv(
+                attn_metadata, mixed_vkq, b, a, ssm_state, batch, width, out
+            )
         dst, slots, read = self._spec_slot_tables(
             attn_metadata, mixed_vkq.size(0), batch, width
         )
@@ -1227,9 +1377,129 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             output=None
             if out is None or dst is not None
             else out.view(batch, width, self.num_heads, self.head_dim),
+            **self._s16_kwargs(ssm_state),
         )
         core_out = core_out.reshape(batch * width, self.num_heads, self.head_dim)
         return core_out if dst is None else core_out.index_select(0, dst)
+
+    def _spec_frv(
+        self,
+        attn_metadata: GDNAttentionMetadata,
+        mixed_vkq: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        ssm_state: torch.Tensor,
+        batch: int,
+        width: int,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """VLLM_NM4_GDP_FRV: the verify on gdp_frv.py's kernel (snapshot after
+        token 0 into spec column 0, draft records into spec column 1, replay of
+        the previous window's accepted drafts first)."""
+        from vllm.models.nemotron_shortcut.nvidia.gdp_frv import gdp_frv_verify
+
+        dst, read, rec, npend = self._frv_tables(
+            attn_metadata, mixed_vkq.size(0), batch, width
+        )
+        if dst is not None:
+            mixed_vkq, b, a = (
+                _pad_spec_window(t, dst, batch * width) for t in (mixed_vkq, b, a)
+            )
+        value, key, query = self._split_heads(mixed_vkq, l2norm_qk=False)
+        logger.info_once(
+            "GDP MTP verify: FRV (1 snapshot + update records, exact replay; "
+            "VLLM_NM4_GDP_FRV)"
+        )
+        core_out = gdp_frv_verify(
+            q=query.reshape(batch, width, self.num_groups, self.key_head_dim),
+            k=key.reshape(
+                batch, width, self.num_householder, self.num_groups, self.key_head_dim
+            ),
+            v=value.reshape(
+                batch, width, self.num_householder, self.num_heads, self.head_dim
+            ),
+            state=ssm_state,
+            read_idx=read,
+            rec_idx=rec,
+            npend=npend,
+            snap_idx=read,
+            A_log=self.A_log.float(),
+            a=a.reshape(batch, width, self.num_heads),
+            dt_bias=self.dt_bias.float(),
+            b=b.reshape(batch, width, self.num_householder, self.num_heads),
+            output=None
+            if out is None or dst is not None
+            else out.view(batch, width, self.num_heads, self.head_dim),
+        )
+        core_out = core_out.reshape(batch * width, self.num_heads, self.head_dim)
+        return core_out if dst is None else core_out.index_select(0, dst)
+
+    def _frv_tables(
+        self,
+        attn_metadata: GDNAttentionMetadata,
+        n_rows: int,
+        batch: int,
+        width: int,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(dst, read, rec, npend) of an FRV verify: dst as in
+        _spec_slot_tables; read = spec column 0 (the snapshot slot, read and
+        rewritten), rec = spec column 1 (the record slot, read and rewritten;
+        taken unmasked, since a short window may still have records of the
+        previous window to replay), npend = num_accepted - 1 (the previous
+        window's accepted drafts). Built once per step and per capture."""
+        spec_indices = attn_metadata.spec_state_indices_tensor
+        num_accepted = attn_metadata.num_accepted_tokens
+        query_start_loc = attn_metadata.spec_query_start_loc
+        assert spec_indices is not None and num_accepted is not None
+        assert query_start_loc is not None
+        assert spec_indices.size(-1) >= 2, "FRV needs a record column"
+        cache_key = (n_rows, torch.cuda.is_current_stream_capturing())
+        cached = getattr(attn_metadata, "_gdp_frv_tables", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        dst = None
+        if n_rows != batch * width:
+            starts = query_start_loc[:batch].long()
+            lens = query_start_loc[1 : batch + 1].long() - starts
+            rows = torch.repeat_interleave(torch.arange(batch, device=lens.device), lens)
+            offsets = torch.arange(n_rows, device=lens.device) - torch.repeat_interleave(
+                starts, lens
+            )
+            dst = rows * width + offsets
+        # Fresh unit-stride rows: .contiguous() keeps a [1]-sized column view at
+        # stride 2 (a size-1 tensor counts as contiguous), which gdp_frv's index
+        # check rejects in batch-1 steps (warm-up / capture).
+        tab = torch.empty((2, batch), dtype=torch.int32, device=spec_indices.device)
+        tab.copy_(spec_indices[:batch, :2].t())
+        tab.masked_fill_(tab == NULL_BLOCK_ID, -1)
+        read, rec = tab[0], tab[1]
+        npend = torch.empty(batch, dtype=torch.int32, device=spec_indices.device)
+        npend.copy_(num_accepted[:batch]).sub_(1).clamp_(0, width - 1)
+        tables = (dst, read, rec, npend)
+        attn_metadata._gdp_frv_tables = (cache_key, tables)  # type: ignore[attr-defined]
+        return tables
+
+    def _s16_seed(self, ssm_state: torch.Tensor) -> torch.Tensor | None:
+        """FP16 GDP state with stochastic rounding: this layer's step seed (a
+        fixed view of the seed buffer, refilled every forward)."""
+        if not self._s16_rounds:
+            return None
+        seed = self.__dict__.get("_s16_seed_t")
+        if seed is None:
+            seed = self._s16_seed_t = _s16.seed(
+                ssm_state.device, self._s16_owner, self._s16_index
+            )
+        return seed
+
+    def _s16_kwargs(self, ssm_state: torch.Tensor) -> dict:
+        """The CUDA recurrence's rounding arguments for an FP16 state pool."""
+        if not self._state16:
+            return {}
+        _s16.engaged("verify")
+        return {
+            "rand_seed": self._s16_seed(ssm_state),
+            "philox_rounds": self._s16_rounds,
+        }
 
     def _spec_slot_tables(
         self,
@@ -1592,11 +1862,18 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             has_initial_state = attn_metadata.has_initial_state
             assert has_initial_state is not None
             # GDP prefill PDL: the gather and the zero fill in one PDL launch.
-            initial_state = (
-                _gdp_pdl.gather_rows(ssm_state, state_indices, has_initial_state)
-                if pdl
-                else None
-            )
+            # FP16 GDP state: the gather widens to float32 and zero fills in one
+            # launch (a PDL launch with the lever), so FROST sees float32 states.
+            if self._state16:
+                initial_state = _s16.gather_rows(
+                    ssm_state, state_indices, has_initial_state, pdl=pdl
+                )
+            else:
+                initial_state = (
+                    _gdp_pdl.gather_rows(ssm_state, state_indices, has_initial_state)
+                    if pdl
+                    else None
+                )
             if initial_state is None:
                 initial_state = ssm_state[state_indices].contiguous()
                 if GDPIDX_FAST:
@@ -1664,7 +1941,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 out,
                 gates=gates,
             )
-            if pdl and _gdp_pdl.scatter_rows(ssm_state, state_indices, last_state):
+            if self._state16:
+                self._s16_store(ssm_state, state_indices, last_state, pdl)
+            elif pdl and _gdp_pdl.scatter_rows(ssm_state, state_indices, last_state):
                 pass  # GDP prefill PDL: the final-state scatter in one PDL launch
             elif GDPIDX_FAST:
                 # `x[idx] = v` (one index tensor) is x.index_put_((idx,), v).
@@ -1680,6 +1959,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # CAKE takes dense gate rows (GDP no-copy passes views).
             b, a = b.contiguous(), a.contiguous()
         decode_indices = state_indices[:num_decodes].to(torch.int32)
+        if self._state16:
+            # FP16 GDP state: non-spec decode rows run the CUDA recurrence at
+            # T = 1 (the verify's kernel and rounding) instead of CAKE.
+            gated_delta_product_mtp = self._s16_decode_kernel()
         core_out, _ = gated_delta_product_mtp(
             q=query.reshape(num_decodes, 1, self.num_groups, self.key_head_dim),
             k=key.reshape(
@@ -1700,8 +1983,30 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             output=None
             if out is None
             else out.view(num_decodes, 1, self.num_heads, self.head_dim),
+            **self._s16_kwargs(ssm_state),
         )
         return core_out.reshape(num_tokens, self.num_heads, self.head_dim)
+
+    def _s16_decode_kernel(self) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+        """FP16 GDP state: the CUDA recurrence for non-spec decode rows."""
+        fn = _GDP_RECUR_KERNELS.get(_GDP_RECUR)
+        if fn is None:
+            from vllm.models.nemotron_shortcut.nvidia.gdp_recur import spec_kernel
+
+            fn = _GDP_RECUR_KERNELS[_GDP_RECUR] = spec_kernel(_GDP_RECUR)
+        return fn
+
+    def _s16_store(
+        self,
+        ssm_state: torch.Tensor,
+        slots: torch.Tensor,
+        states: torch.Tensor,
+        pdl: bool,
+    ) -> None:
+        """FP16 GDP state: ``ssm_state[slots] = states`` (float32 rows) rounded
+        into the float16 pool (a PDL launch with the prefill PDL lever)."""
+        seed = self._s16_seed(ssm_state)
+        _s16.scatter_rows(ssm_state, slots, states, seed, self._s16_rounds, pdl=pdl)
 
     def _export_checkpoints(
         self,
@@ -1718,6 +2023,27 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         """Publish each checkpoint: the state there (``last_1``, one row per
         non-spec row, or row ``rows[i]`` for row i) and the conv window before
         it. ``pdl``: the export kernel launches with PDL (gdp_pdl.py)."""
+        if self._state16:
+            # FP16 GDP state: the conv windows as before (the exporter without
+            # recurrent buffers), the float32 states rounded into the pool.
+            self._checkpoint_exporter.export(
+                checkpoint,
+                raw_qkv=raw_vkq,
+                conv_state=conv_state,
+                cu_seqlens=query_start_loc,
+                pdl=pdl,
+            )
+            _s16.export_rows(
+                ssm_state,
+                checkpoint.state_indices,
+                checkpoint.checkpoint_offsets,
+                last_1,
+                rows,
+                self._s16_seed(ssm_state),
+                self._s16_rounds,
+                pdl=pdl,
+            )
+            return
         if _LAUNCH_REPLAY:
             exporter = self._checkpoint_exporter
             offs, cidx = checkpoint.checkpoint_offsets, checkpoint.state_indices
@@ -1838,7 +2164,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             rows=split.series_rows if pdl else None,
             pdl=pdl,
         )
-        if not (pdl and _gdp_pdl.scatter_rows(ssm_state, state_indices, res[1])):
+        if self._state16:
+            self._s16_store(ssm_state, state_indices, res[1], pdl)
+        elif not (pdl and _gdp_pdl.scatter_rows(ssm_state, state_indices, res[1])):
             ssm_state[state_indices] = res[1].to(ssm_state.dtype)
         return out
 
@@ -1955,7 +2283,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         last_1 = last_1.contiguous()
         # Final states of the rows without a checkpoint; the checkpointed rows'
         # running slots are overwritten by phase 2.
-        if not (pdl and _gdp_pdl.scatter_rows(ssm_state, state_indices, last_1)):
+        if self._state16:
+            self._s16_store(ssm_state, state_indices, last_1, pdl)
+        elif not (pdl and _gdp_pdl.scatter_rows(ssm_state, state_indices, last_1)):
             ssm_state[state_indices] = last_1.to(ssm_state.dtype)
         # Publish each checkpoint: phase 1's state there and the conv window
         # before it. Skips rows without one and null slots.
@@ -1969,14 +2299,16 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             pdl=pdl,
         )
         # Pass B would read the checkpoint back from the cache, i.e. in the
-        # cache dtype.
+        # cache dtype. FP16 GDP state: the continuation inside one prefill
+        # stays float32 (never rounded); only the published checkpoint is.
+        rec_dtype = torch.float32 if self._state16 else ssm_state.dtype
         init_2 = (
             _gdp_pdl.gather_rows(last_1, split.rows_2)
-            if pdl and last_1.dtype == ssm_state.dtype
+            if pdl and last_1.dtype == rec_dtype
             else None
         )
         if init_2 is None:
-            init_2 = last_1.index_select(0, split.rows_2).to(ssm_state.dtype)
+            init_2 = last_1.index_select(0, split.rows_2).to(rec_dtype)
         if fused is not None:
             assert split.tokens is not None
             out_2 = out_p[n1p:]
@@ -2024,7 +2356,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
         else:
             rows_2_slots = state_indices.index_select(0, split.rows_2)
-        if not (pdl and _gdp_pdl.scatter_rows(ssm_state, rows_2_slots, last_2)):
+        if self._state16:
+            self._s16_store(ssm_state, rows_2_slots, last_2, pdl)
+        elif not (pdl and _gdp_pdl.scatter_rows(ssm_state, rows_2_slots, last_2)):
             ssm_state[rows_2_slots] = last_2.to(ssm_state.dtype)
         return out
 
@@ -2037,6 +2371,11 @@ def nemotron_shortcut_gdp(
     layer_name: str,
 ) -> None:
     self = get_forward_context().no_compile_layers[layer_name]
+    if _sidechain.ON:
+        # A shortcut-MoE block's side chain runs beside this eager op in mixed steps.
+        with _sidechain.region(layer_name, mixed_vkq.shape[0]):
+            self._forward(mixed_vkq, b, a, core_out)
+        return
     self._forward(mixed_vkq, b, a, core_out)
 
 

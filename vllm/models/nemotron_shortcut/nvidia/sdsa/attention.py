@@ -7,6 +7,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CacheConfig,
@@ -22,11 +23,13 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.models.nemotron_shortcut.nvidia import sidechain as _sidechain
 from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SDSA_CORE_HEAD_SIZE,
-    SdsaAttentionBackend,
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
+    SdsaPagesMetadata,
+    sdsa_attention_backend,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa import dcp_graphs
 from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
@@ -108,7 +111,13 @@ def nemotron_shortcut_sdsa_indexer(
     valid_counts: torch.Tensor,
     layer_name: LayerNameType,
 ) -> None:
-    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    name = _resolve_layer_name(layer_name)
+    layer = get_forward_context().no_compile_layers[name]
+    if _sidechain.ON:
+        # A shortcut-MoE block's side chain runs beside this eager op in mixed steps.
+        with _sidechain.region(name, query.shape[0]):
+            layer.select(query, key)
+        return
     layer.select(query, key)
 
 
@@ -150,6 +159,13 @@ def _split_at_indexer(vllm_config) -> None:
         )
 
 
+def _decsel_on(rows: int) -> bool:
+    """Whether decode requests of `rows` query rows take the fused decode
+    selector (VLLM_SDSA_DECSEL: 1 the MTP verify rows, 2 every decode row)."""
+    mode = envs.VLLM_SDSA_DECSEL
+    return mode == 2 or (mode == 1 and rows > 1)
+
+
 @dataclasses.dataclass(frozen=True)
 class SdsaBuffers:
     """The selection buffers that the SDSA layers of a model share: each query
@@ -181,6 +197,69 @@ def allocate_sdsa_buffers(vllm_config: VllmConfig, top_k: int) -> SdsaBuffers:
         topk_indices=torch.zeros(rows, top_k, dtype=torch.int32, device=device),
         mask=torch.zeros(max_tokens, columns // 32, dtype=torch.int32, device=device),
     )
+
+
+def decode_chunks(count: int, per: int) -> list[tuple[int, int]]:
+    """[begin, end) request ranges of a step's `count` decode requests in even
+    chunks of at most `per` (the first ones one longer when they do not divide)."""
+    chunks = cdiv(count, per)
+    size, extra = divmod(count, chunks)
+    ranges, begin = [], 0
+    for chunk in range(chunks):
+        end = begin + size + (chunk < extra)
+        ranges.append((begin, end))
+        begin = end
+    return ranges
+
+
+def select_decode_chunked(
+    packed_query: torch.Tensor,
+    query_scales: torch.Tensor | None,
+    key_cache: torch.Tensor,
+    key_scales: torch.Tensor | None,
+    block_table: torch.Tensor,
+    lengths: torch.Tensor,
+    requests: torch.Tensor,
+    scores: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_workspace: torch.Tensor,
+    *,
+    first: int,
+    count: int,
+    rows_per_decode: int,
+) -> None:
+    """The dense decode selector (indexer_scores, then gvr_2's Top-K) on decode
+    requests first .. first + count - 1, whose rows are rows_per_decode each
+    from row first * rows_per_decode, in even chunks of the requests that the
+    score buffer `scores` holds. Each launch takes exactly the arguments the
+    unchunked selector gives those requests' rows, so every row's scores are
+    bitwise the same and its Top-K is gvr_2's (exact up to ties, as always);
+    with one chunk the launches are the unchunked selector's."""
+    from flashinfer.sdsa import indexer_scores
+
+    per = len(scores) // rows_per_decode
+    for begin, end in decode_chunks(count, per):
+        mine = slice(first + begin, first + end)
+        rows = slice(mine.start * rows_per_decode, mine.stop * rows_per_decode)
+        chunk_scores = scores[: rows.stop - rows.start]
+        chunk_lengths = lengths[mine]
+        indexer_scores(
+            packed_query[rows],
+            key_cache,
+            block_table[mine],
+            chunk_lengths,
+            requests=requests[: end - begin],
+            scores=chunk_scores,
+            query_scales=_rows(query_scales, rows),
+            key_scales=key_scales,
+        )
+        _top_k(
+            chunk_scores,
+            chunk_lengths,
+            topk_indices[rows],
+            topk_workspace,
+            rows_per_decode,
+        )
 
 
 class SdsaAttention(nn.Module):
@@ -237,6 +316,32 @@ class SdsaAttention(nn.Module):
         self.dcp_world, self.dcp_rank = get_dcp_world_size_and_rank(
             vllm_config.parallel_config.decode_context_parallel_size > 1
         )
+        # The fused decode selector (VLLM_SDSA_DECSEL) takes all of a rank's
+        # decode rows in one call, so its arena is sized by this untrimmed row
+        # count even when VLLM_SDSA_WS_TRIM shrinks the dense score buffer.
+        self.decsel_max_rows = self.decode_scores[0][0]
+        # VLLM_SDSA_WS_TRIM (envs.py): the TP path's dense decode selector scores
+        # at most `ws_trim` requests per launch, so its score buffer (part of the
+        # workspace the KV cache is sized around) holds that many, not
+        # max_num_seqs / TP; 0 keeps today's buffer.
+        self.ws_trim = 0
+        if (
+            envs.VLLM_SDSA_WS_TRIM > 0
+            and self.dcp_world == 1
+            and sdsa_config.fused("decode") is False
+        ):
+            self.ws_trim = envs.VLLM_SDSA_WS_TRIM
+            requests = min(cdiv(scheduler.max_num_seqs, tp), self.ws_trim)
+            self.decode_scores = (
+                (requests * self.decode_rows, self.decode_scores[0][1]),
+                torch.float32,
+            )
+            if envs.VLLM_SDSA_DECSEL and envs.VLLM_SDSA_DECSEL_CHECK:
+                raise ValueError(
+                    "VLLM_SDSA_DECSEL_CHECK runs the dense decode selector on "
+                    "every decode row, which needs the untrimmed decode-score "
+                    "buffer: unset VLLM_SDSA_WS_TRIM for check runs"
+                )
         if self.dcp_world > 1:
             from vllm.v1.attention.ops.dcp import get_dcp_workspace_max_num_tokens
 
@@ -274,7 +379,7 @@ class SdsaAttention(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}{SDSA_CORE_SUFFIX}",
-            attn_backend=SdsaAttentionBackend,
+            attn_backend=sdsa_attention_backend(vllm_config),
             topk_indices_buffer=self.topk_indices,
             valid_counts_buffer=self.valid_counts,
             indexer_name=indexer_cache_name,
@@ -390,9 +495,22 @@ class SdsaAttention(nn.Module):
                     lengths = self.decode_requests.new_zeros(count)
                     out = top[: count * rows]
                     _top_k(scores[: len(out)], lengths, out, topk_workspace, rows)
+        if attn_metadata is None and self.dcp_world == 1 and envs.VLLM_SDSA_DECSEL:
+            from vllm.models.nemotron_shortcut.nvidia.sdsa import decsel_sm100
+
+            decsel_sm100.reserve(
+                self.decsel_max_rows,
+                self._decsel_row_options(),
+                self.max_model_len,
+                self.sdsa_config,
+                topk_workspace,
+            )
         if attn_metadata is None:
+            # Trimmed (VLLM_SDSA_WS_TRIM): only prefill requests (at most
+            # max_num_seqs a step) take the arena's samples; the dense decode
+            # selector takes none.
             reserve(
-                len(self.decode_requests),
+                len(self.decode_requests) // (self.decode_rows if self.ws_trim else 1),
                 len(self.valid_counts),
                 self.max_model_len,
                 topk_workspace,
@@ -402,7 +520,8 @@ class SdsaAttention(nn.Module):
         assert isinstance(attn_metadata, dict)
         metadata = attn_metadata[self.indexer_cache.prefix]
         assert isinstance(metadata, SdsaIndexerMetadata)
-        # The indexer cache and the core share one block table and slot mapping.
+        # The indexer cache and the core share one KV cache group. Block-outer,
+        # each has its own pages, so its own block table and kernel-page slots.
         block_table = metadata.block_table
         num_decodes, rows_per_decode = metadata.num_decodes, metadata.decode_rows
         num_decode_rows, prefill = num_decodes * rows_per_decode, metadata.prefill
@@ -412,10 +531,13 @@ class SdsaAttention(nn.Module):
         key_cache, key_scales = indexer_pages(
             self.indexer_cache.kv_cache, self.sdsa_config.indexer_dtype
         )
-        slot_mapping = get_forward_context().slot_mapping
-        assert isinstance(slot_mapping, dict)
         num_keys = metadata.num_actual_tokens
-        slots = slot_mapping[self.indexer_cache.prefix][:num_keys]
+        if metadata.block_outer:
+            slots = metadata.slot_mapping[:num_keys]
+        else:
+            slot_mapping = get_forward_context().slot_mapping
+            assert isinstance(slot_mapping, dict)
+            slots = slot_mapping[self.indexer_cache.prefix][:num_keys]
         query_slots = metadata.query_slots  # the query tokens' rows
         query = query[: len(query_slots)]
         num_query_rows = num_decode_rows
@@ -539,7 +661,42 @@ class SdsaAttention(nn.Module):
             rows = slice(first * rows_per_decode, mine.stop * rows_per_decode)
             out = self.topk_indices[rows]
             count = mine.stop - first
-            if count > 0 and metadata.dense_lens is not None:
+            if (
+                count > 0
+                and metadata.dense_lens is not None
+                and _decsel_on(rows_per_decode)
+            ):
+                # VLLM_SDSA_DECSEL: the same rows' exact Top-K without the FP32
+                # score matrix (sdsa/decsel_sm100.py).
+                self._decsel(
+                    metadata,
+                    mine,
+                    rows_per_decode,
+                    packed_query[rows],
+                    _rows(query_scales, rows),
+                    key_cache,
+                    key_scales,
+                    block_table[mine],
+                    out,
+                    topk_workspace,
+                )
+            elif count > 0 and metadata.dense_lens is not None and self.ws_trim:
+                select_decode_chunked(
+                    packed_query,
+                    query_scales,
+                    key_cache,
+                    key_scales,
+                    block_table,
+                    metadata.dense_lens,
+                    self.decode_requests,
+                    manager.get_simultaneous(self.decode_scores)[0],
+                    self.topk_indices,
+                    topk_workspace,
+                    first=first,
+                    count=count,
+                    rows_per_decode=rows_per_decode,
+                )
+            elif count > 0 and metadata.dense_lens is not None:
                 scores = manager.get_simultaneous(self.decode_scores)[0][: len(out)]
                 lengths = metadata.dense_lens[mine]
                 indexer_scores(
@@ -566,6 +723,11 @@ class SdsaAttention(nn.Module):
                 gathered = sp_all_gather(own.view(torch.float32))[:num_decode_rows]
                 self.topk_indices[:num_decode_rows] = gathered.view(torch.int32)
         if prefill is not None:
+            core_table = None  # block-outer, the core's own pages
+            if metadata.block_outer:
+                core = attn_metadata[self.core.layer_name]
+                assert isinstance(core, SdsaPagesMetadata) and core.block_outer
+                core_table = core.block_table
             prefill.run(
                 packed_query[num_decode_rows:],
                 _rows(query_scales, slice(num_decode_rows, None)),
@@ -575,7 +737,91 @@ class SdsaAttention(nn.Module):
                 valid_counts=self.valid_counts,
                 mask=self.mask,
                 topk_workspace=topk_workspace,
+                core_table=core_table,
             )
+
+    def _decsel_row_options(self) -> tuple[int, ...]:
+        """The rows per decode request the fused decode selector serves: the
+        MTP verify rows (mode 1), and one-row decodes too (mode 2)."""
+        return tuple(r for r in sorted({1, self.decode_rows}) if _decsel_on(r))
+
+    def _decsel(
+        self,
+        metadata: SdsaIndexerMetadata,
+        mine: slice,
+        rows: int,
+        query: torch.Tensor,
+        query_scales: torch.Tensor | None,
+        key_cache: torch.Tensor,
+        key_scales: torch.Tensor | None,
+        block_table: torch.Tensor,
+        out: torch.Tensor,
+        topk_workspace: torch.Tensor,
+    ) -> None:
+        """The fused decode selector on decode requests `mine` (query: their
+        rows, `rows` each) into `out`; the per-row inputs are derived once per
+        step and shared by the layers."""
+        from vllm.models.nemotron_shortcut.nvidia.sdsa import decsel_sm100
+
+        assert metadata.dense_lens is not None
+        count = mine.stop - mine.start
+        key = (rows, mine.start, mine.stop)
+        cached = getattr(metadata, "_decsel_derived", None)
+        if cached is None or cached[0] != key:
+            derived = decsel_sm100.derive(
+                metadata.dense_lens[mine],
+                rows,
+                self.decode_requests[:count],
+                self.max_model_len,
+            )
+            cached = (key, derived)
+            metadata._decsel_derived = cached  # type: ignore[attr-defined]
+        jobs, layout_rows = decsel_sm100.layout_args(
+            self.decsel_max_rows, self._decsel_row_options()
+        )
+        manager = current_workspace_manager()
+        arena = manager.get_simultaneous(
+            *decsel_sm100.arena_layout(
+                jobs, layout_rows, self.max_model_len, self.sdsa_config
+            )
+        )
+        decsel_sm100.select_decode_rows(
+            query,
+            query_scales,
+            key_cache,
+            key_scales,
+            block_table,
+            cached[1],
+            out,
+            topk_workspace=topk_workspace,
+            sample_offsets=metadata.sample_offsets,
+            arena=arena,
+            arrival_counts=decsel_sm100.arrivals(jobs),
+            max_context=self.max_model_len,
+            config=self.sdsa_config,
+        )
+        if envs.VLLM_SDSA_DECSEL_CHECK and not torch.cuda.is_current_stream_capturing():
+            # Debug: the dense selector on the same rows (into the decode-score
+            # buffer, which the arena shares: the fused rows are in `out`).
+            from flashinfer.sdsa import indexer_scores
+
+            from vllm.models.nemotron_shortcut.nvidia.sdsa import decsel_check
+
+            lengths = metadata.dense_lens[mine]
+            scores = manager.get_simultaneous(self.decode_scores)[0][: len(out)]
+            indexer_scores(
+                query,
+                key_cache,
+                block_table,
+                lengths,
+                requests=self.decode_requests[:count],
+                scores=scores,
+                query_scales=query_scales,
+                key_scales=key_scales,
+            )
+            ref = torch.empty_like(out)
+            _top_k(scores, lengths, ref, topk_workspace, rows)
+            decsel_check.check(self.layer_name, scores, cached[1][0], ref, out)
 
     def _dcp_scratch(self) -> list[torch.Tensor]:
         """DCP's selection scratch (sdsa/dcp.py select_dcp): the rows' local

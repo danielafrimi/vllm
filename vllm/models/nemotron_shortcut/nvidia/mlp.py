@@ -14,6 +14,9 @@ from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
+import vllm.envs as envs
+
+from . import fc1_relu2q as _c1
 from . import resid_quant as _rq
 
 
@@ -66,9 +69,32 @@ class NemotronShortcutMLP(nn.Module):
         self._rq_relu2 = _rq.enabled("relu2_q") and _rq.relu2_quant_ok(
             self.act_fn, self.down_proj
         )
+        # VLLM_NM4_C1: up_proj's GEMM also runs that activation + quant in its
+        # epilogue (bit-identical; fc1_relu2q.py); default off.
+        self._c1 = (
+            self._rq_relu2
+            and envs.VLLM_NM4_C1
+            and _c1.usable(self.up_proj, self.down_proj)
+        )
+        if self._c1:
+            _c1.register_op()
+            _c1.note_config()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x, _ = self.up_proj(x)
+        up = self.up_proj
+        if self._c1 and up.weight.shape[0] == up.output_size_per_partition:
+            qa = up.quant_method.kernel.prepare_input(up, x)
+            q, sf = torch.ops.vllm.nm4_c1_fc1_relu2q(
+                qa.data,
+                up.weight,
+                qa.scale,
+                up.weight_scale,
+                up.alpha,
+                self.down_proj.input_global_scale_inv,
+            )
+            x, _ = self.down_proj(_rq.quantized(q, sf))
+            return x
+        x, _ = up(x)
         if self._rq_relu2:
             q, sf = torch.ops.vllm.nm4_rq_relu2_quant(
                 x, self.down_proj.input_global_scale_inv

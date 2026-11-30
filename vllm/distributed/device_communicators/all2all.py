@@ -95,7 +95,7 @@ class AgRsAll2AllManager(All2AllManagerBase):
         (flag off, uneven sizes, or the channel is unavailable: NCCL then)."""
         if not _EPONE:
             return None
-        from vllm.distributed.device_communicators import ep_oneshot
+        from vllm.models.nemotron_shortcut.nvidia import ep_oneshot
 
         if any(s != sizes[0] for s in sizes):
             ep_oneshot.note_uneven(dist_group, op)

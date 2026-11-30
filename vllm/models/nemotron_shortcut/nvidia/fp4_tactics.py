@@ -7,8 +7,8 @@ CuTe-DSL persistent dense SM100 kernel, and its warm-up skips FlashInfer's
 autotuner for "fp4_gemm", so every call runs the runner's untuned analytical
 tactic. That tactic is computed once per power-of-two M bucket, at the bucket's
 top M, and reused for every M in the bucket. Just above a power of two it can
-be far from the best tile (GDP in_proj at M 5,120 on GB300:
-84.5 us with the bucket's tactic, 66.5 us with the best one).
+be far from the best tile (for some of the model's projection shapes the
+bucket's tactic is clearly slower than the best one).
 
 With ``VLLM_NM4_FP4_TACTICS=<table.json>`` a ``flashinfer_mm_fp4`` call whose
 (N, K, M) has a table entry calls the same runner object ``mm_fp4`` uses
@@ -156,6 +156,22 @@ def _compare(ref: torch.Tensor, out: torch.Tensor) -> dict:
         out_finite=bool(torch.isfinite(out).all()),
     )
     return rec
+
+
+def lookup(m: int, n: int, k: int):
+    """The table's tactic for a BF16-out, scalar-alpha (M, N, K) call on this
+    device (as maybe_mm_fp4_table picks it), else None. Used by VLLM_NM4_C1's
+    fused fc1 kernel to run the tactic today's call runs."""
+    global _STATE
+    if _STATE is None:
+        _STATE = _init()
+    st = _STATE
+    if not st["on"]:
+        return None
+    for lo, hi, t in st["table"].get((_round_up(n, 32), k)) or ():
+        if lo <= m < hi:
+            return t
+    return None
 
 
 def maybe_mm_fp4_table(

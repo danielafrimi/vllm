@@ -19,7 +19,7 @@ from vllm.v1.sample.ops.topk_topp_sampler import (
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
-from vllm.v1.worker.gpu.sample import top_p_bf16
+from vllm.v1.sample.ops import topk_topp_triton as _topp_slots
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
@@ -236,7 +236,8 @@ class Sampler:
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
             return logits
 
-        if top_p_bf16.ENABLED and not skip_top_k_top_p:
+        top_p_bf16 = _topp_slots._topp_bf16
+        if top_p_bf16 is not None and top_p_bf16.ENABLED and not skip_top_k_top_p:
             fused = top_p_bf16.apply(self, logits, expanded_idx_mapping, idx_mapping_np)
             if fused is not None:
                 return fused

@@ -11,6 +11,7 @@ import torch
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.mamba.abstract import (
+    gdp_frv_slots_enabled,
     get_kv_cache_checkpoint_alignment,
     get_mamba_num_speculative_blocks,
 )
@@ -18,7 +19,6 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     GDP_FORCE_SPLIT,
     MambaPrefillCheckpointBuilder,
     MambaPrefillCheckpointMetadata,
-    forced_prefill_checkpoint,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     get_replayssm_align_block_size,
@@ -226,6 +226,20 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.num_spec = 0
         self.use_spec_decode: bool = self.num_spec > 0
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
+        # Columns of the spec-decode state indices: one per window token, or
+        # under VLLM_NM4_GDP_FRV_SLOTS=2 the 1 + num_speculative_blocks (= 2)
+        # state columns the block table holds (FRV reads and writes spec
+        # columns 0 and 1 only; gdp.py takes the window from num_spec).
+        self.spec_state_width: int = (
+            min(self.num_spec + 1, 1 + self.num_speculative_blocks)
+            if gdp_frv_slots_enabled()
+            else self.num_spec + 1
+        )
+        if self.use_spec_decode and self.spec_state_width < 2:
+            raise ValueError(
+                "VLLM_NM4_GDP_FRV_SLOTS=2: FRV needs a record column "
+                f"(spec state width {self.spec_state_width})"
+            )
 
         self.use_full_cuda_graph: bool = (
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
@@ -251,7 +265,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             )
 
         self.spec_state_indices_tensor: torch.Tensor = torch.empty(
-            (self.decode_cudagraph_max_bs, self.num_spec + 1),
+            (self.decode_cudagraph_max_bs, self.spec_state_width),
             dtype=torch.int32,
             device=device,
         )
@@ -518,7 +532,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 # Padded sequences trail the spec decodes, so slice them off
                 # rather than gather with the host mask (an H2D copy + a kernel).
                 spec_state_indices_tensor = block_table_tensor[
-                    :num_spec_decodes, : self.num_spec + 1
+                    :num_spec_decodes, : self.spec_state_width
                 ]
                 non_spec_state_indices_tensor = None
                 # Padded sequences are always at the back, so the first
@@ -539,7 +553,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 spec_token_indx = index[num_non_spec_tokens:]
 
                 spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu, : self.num_spec + 1
+                    spec_sequence_masks_cpu, : self.spec_state_width
                 ]
                 non_spec_state_indices_tensor = block_table_tensor[
                     non_spec_sequence_masks_cpu, 0
@@ -655,6 +669,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 request_rows = (~spec_sequence_masks_cpu).nonzero().flatten().tolist()
             checkpoint = self.checkpoint_builder.build(m, request_rows)
             if checkpoint is None and GDP_FORCE_SPLIT:
+                from vllm.models.nemotron_shortcut.nvidia.gdp_force_split import (
+                    forced_prefill_checkpoint,
+                )
+
                 checkpoint = forced_prefill_checkpoint(m, request_rows, GDP_FORCE_SPLIT)
             if checkpoint is not None and self.gdn_prefill_backend == "aiter_flydsl":
                 # FlyDSL cannot store checkpoints, so this step runs the
@@ -860,9 +878,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_indices = non_spec_indices[m.num_decodes :]
         elif m.num_prefills == 0:
             # Same as build(): padded sequences trail the spec decodes.
-            spec_indices = blk_table[: m.num_spec_decodes, : self.num_spec + 1]
+            spec_indices = blk_table[: m.num_spec_decodes, : self.spec_state_width]
         else:
-            spec_indices = blk_table[masks, : self.num_spec + 1]
+            spec_indices = blk_table[masks, : self.spec_state_width]
             non_spec_indices = prefill_indices = blk_table[~masks, 0]
 
         if self._stage_spec_decode(
