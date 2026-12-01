@@ -32,6 +32,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         )
         self.prefill_cudagraph_manager: SpeculatorCudaGraphManager | None = None
         self.decode_cudagraph_manager: SpeculatorCudaGraphManager | None = None
+        # The first draft step the decode loop runs. A drafter whose prefill
+        # pass only fills its caches samples draft token 0 in the loop (0).
+        self.first_decode_step = 1
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # Subclasses create prefill_cudagraph_manager before calling this.
@@ -239,8 +242,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
         attn_metadata = None
         slot_mappings_by_layer = None
-        for step in range(1, num_speculative_steps):
-            if not skip_attn and (self.advance_draft_positions or step == 1):
+        first = self.first_decode_step
+        for step in range(first, num_speculative_steps):
+            if not skip_attn and (self.advance_draft_positions or step == first):
                 slot_mappings = self.block_tables.compute_slot_mappings(
                     idx_mapping,
                     query_start_loc,
@@ -332,9 +336,10 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
 
-        for step in range(1, num_speculative_steps):
+        first = self.first_decode_step
+        for step in range(first, num_speculative_steps):
             if attn_metadata is not None and (
-                self.advance_draft_positions or step == 1
+                self.advance_draft_positions or step == first
             ):
                 self.block_tables.compute_slot_mappings(
                     idx_mapping,

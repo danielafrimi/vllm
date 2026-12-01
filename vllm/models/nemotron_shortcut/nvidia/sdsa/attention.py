@@ -444,6 +444,84 @@ class SdsaAttention(nn.Module):
             q_scale.data.copy_(k_scale.data)
         return loaded
 
+    def write_keys(self, query: torch.Tensor, key: torch.Tensor) -> None:
+        """Only cache the step's indexer keys: select's first part, the same
+        write call on the same inputs (the query rows are packed into scratch
+        and dropped), without the scoring and the Top-K. The draft row cut's
+        cache-fill pass uses it; select is unchanged."""
+        from flashinfer.sdsa import quantize_write_index_qk_nvfp4
+
+        attn_metadata = get_forward_context().attn_metadata
+        if attn_metadata is None:  # profiling / dummy pass without metadata
+            return
+        assert isinstance(attn_metadata, dict)
+        metadata = attn_metadata[self.indexer_cache.prefix]
+        assert isinstance(metadata, SdsaIndexerMetadata)
+        num_decode_rows = metadata.num_decodes * metadata.decode_rows
+        prefill = metadata.prefill
+        key_cache, key_scales = indexer_pages(
+            self.indexer_cache.kv_cache, self.sdsa_config.indexer_dtype
+        )
+        num_keys = metadata.num_actual_tokens
+        if metadata.block_outer:
+            slots = metadata.slot_mapping[:num_keys]
+        else:
+            slot_mapping = get_forward_context().slot_mapping
+            assert isinstance(slot_mapping, dict)
+            slots = slot_mapping[self.indexer_cache.prefix][:num_keys]
+        query_slots = metadata.query_slots
+        query = query[: len(query_slots)]
+        num_query_rows = num_decode_rows
+        if metadata.dcp_rounds is not None:
+            num_query_rows += sum(len(plan.query_rows) for plan, *_ in metadata.dcp_rounds)
+        elif prefill is not None:
+            num_query_rows += len(prefill.query_rows)
+        new_rows = key.new_empty if prefill is None else key.new_zeros
+        if key_scales is None:
+            packed_query = new_rows(num_query_rows, key_cache.shape[2])
+            write_index_qk(
+                key[:num_keys],
+                slots,
+                key_cache.flatten(0, 1),
+                query,
+                query_slots,
+                packed_query,
+            )
+        else:
+            packed_query = new_rows(
+                num_query_rows, key_cache.shape[2], dtype=torch.uint8
+            )
+            query_scales = new_rows(num_query_rows, key_scales.shape[2], dtype=E4M3)
+            quantize_write_index_qk_nvfp4(
+                key[:num_keys],
+                slots,
+                query,
+                query_slots,
+                key_cache=key_cache,
+                key_scales=key_scales,
+                packed_query=packed_query,
+                query_scales=query_scales,
+            )
+
+    def write_kv(
+        self,
+        indexer_query: torch.Tensor,
+        indexer_key: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+    ) -> None:
+        """Cache a step's keys only: the indexer keys (write_keys) and the core's
+        K / V through the same cache-update op the core's forward calls."""
+        if key.shape[0] == 0:
+            return
+        self.write_keys(indexer_query, indexer_key)
+        core = self.core
+        torch.ops.vllm.unified_kv_cache_update(
+            key.view(-1, core.num_kv_heads, core.head_size),
+            value.view(-1, core.num_kv_heads, core.head_size_v),
+            _encode_layer_name(core.layer_name),
+        )
+
     def select(self, query: torch.Tensor, key: torch.Tensor) -> None:
         """Cache the key and write the query rows in the keys' format, then
         select every row's Top-K keys: the decode rows', as key positions, then

@@ -29,7 +29,15 @@
 //!   that engine becomes the owner (later turns follow it);
 //! * other requests (new sessions) go to the engine with the lowest load:
 //!   KV share (`max(kv usage, in-flight prompt tokens / KV capacity)`) plus
-//!   slot share (`requests / max_num_seqs`).
+//!   slot share (`requests / max_num_seqs`);
+//! * with `VLLM_DP_SESSION_AFFINITY_ROWS=1` a new session goes instead to
+//!   the engine with the fewest decode rows among the engines the overload
+//!   guards accept (ties: the load order above). Every decode row takes
+//!   `1 + speculative tokens` of its engine's per-step token budget, so the
+//!   engine with the fewest rows has the most room left for prompts; placing
+//!   by KV share alone lets engines that hold short sessions collect more of
+//!   them, and the engine with the most rows sets the first-token time.
+//!   Continuations are never moved by this rule.
 //!
 //! The policy is std-only so it can be unit tested without the crate's
 //! dependencies (`rustc --edition 2024 --test dp_affinity.rs`). The glue that
@@ -76,6 +84,9 @@ pub struct AffinityConfig {
     pub stats_interval: Duration,
     /// Optional per-decision CSV log path.
     pub decision_log: Option<String>,
+    /// New sessions go to the engine with the fewest decode rows among the
+    /// engines the overload guards accept, instead of the lowest load.
+    pub rows: bool,
 }
 
 impl Default for AffinityConfig {
@@ -92,8 +103,21 @@ impl Default for AffinityConfig {
             slack: 0.05,
             stats_interval: Duration::from_secs(60),
             decision_log: None,
+            rows: false,
         }
     }
+}
+
+/// An on / off environment switch: `1`, `true`, `yes` or `on` (any case).
+fn switch_on(value: Option<String>) -> bool {
+    value
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 impl AffinityConfig {
@@ -149,6 +173,7 @@ impl AffinityConfig {
                 d.stats_interval.as_secs_f64(),
             )),
             decision_log: get("VLLM_DP_SESSION_AFFINITY_LOG").filter(|p| !p.trim().is_empty()),
+            rows: switch_on(get("VLLM_DP_SESSION_AFFINITY_ROWS")),
         })
     }
 }
@@ -328,6 +353,15 @@ impl EngineLoad {
         };
         self.kv_share() + slots
     }
+
+    /// Decode rows the engine holds or is about to hold: its requests in
+    /// flight (the engine's running and waiting requests plus admissions not
+    /// yet in its report, at least this frontend's own count). Waiting and
+    /// prefilling turns count because they are the next steps' decode rows;
+    /// the engines do not report decode-only rows.
+    pub fn rows(&self) -> u64 {
+        self.requests
+    }
 }
 
 /// Which branch of the policy placed a request.
@@ -373,6 +407,10 @@ pub struct Choice {
     pub matched_tokens: u64,
     /// Longest such match over all engines.
     pub best_matched_tokens: u64,
+    /// A new session under the row rule (`rows` on): the engines the
+    /// overload guards accepted, as a bit mask over positions (0 = none, so
+    /// the load rule placed it). `None` for every other decision.
+    pub rows_eligible: Option<u64>,
 }
 
 /// Decision counts and token sums since start.
@@ -389,10 +427,20 @@ pub struct Counters {
     pub prompt_tokens: u64,
     /// Sum of matched tokens on the chosen engine (expected prefix hits).
     pub matched_tokens: u64,
+    /// New sessions placed on the fewest decode rows (`rows` on).
+    pub new_by_rows: u64,
+    /// New sessions the row rule left to the load rule: no engine passed the
+    /// overload guards (`rows` on).
+    pub rows_fallback: u64,
 }
 
 impl Counters {
     fn count(&mut self, choice: &Choice, prompt_tokens: u64) {
+        match choice.rows_eligible {
+            Some(0) => self.rows_fallback += 1,
+            Some(_) => self.new_by_rows += 1,
+            None => {}
+        }
         let c = match choice.decision {
             Decision::Sticky => &mut self.sticky,
             Decision::New => &mut self.new,
@@ -513,6 +561,7 @@ impl AffinityRouter {
             decision: Decision::Pinned,
             matched_tokens: m.blocks[engine] as u64 * self.config.block_tokens as u64,
             best_matched_tokens: m.best as u64 * self.config.block_tokens as u64,
+            rows_eligible: None,
         };
         self.record(&keys.keys, engine, now_s);
         self.counters.count(&choice, keys.prompt_tokens);
@@ -568,6 +617,7 @@ impl AffinityRouter {
         let continuation =
             m.best > 0 && (!m.junction || best_tokens >= self.config.fork_min_tokens as u64);
         let prompt = keys.prompt_tokens;
+        let mut rows_eligible = None;
         let (engine, decision) = if continuation {
             let target = match m.owner {
                 Some(o) if m.blocks[o] == m.best => o,
@@ -590,7 +640,13 @@ impl AffinityRouter {
                 }
             }
         } else {
-            let e = self.least_loaded(loads, |_| true, &m.blocks);
+            let e = if self.config.rows {
+                let (e, eligible) = self.fewest_rows(loads, prompt, &m.blocks);
+                rows_eligible = Some(eligible);
+                e
+            } else {
+                self.least_loaded(loads, |_| true, &m.blocks)
+            };
             self.rotate = self.rotate.wrapping_add(1);
             let d = if keys.keys.is_empty() {
                 Decision::NoKey
@@ -604,7 +660,31 @@ impl AffinityRouter {
             decision,
             matched_tokens: m.blocks[engine] as u64 * block,
             best_matched_tokens: best_tokens,
+            rows_eligible,
         }
+    }
+
+    /// The row rule for a new session with a prompt of `prompt` tokens: the
+    /// engine with the fewest decode rows among those the overload guards
+    /// accept (KV guard, imbalance guard; the same test a continuation's
+    /// engine must pass), ties in the load order of [`Self::least_loaded`].
+    /// Returns the engine and the accepted engines as a bit mask; with none
+    /// accepted (mask 0) the load rule over all engines decides.
+    fn fewest_rows(&self, loads: &[EngineLoad], prompt: u64, blocks: &[u32]) -> (usize, u64) {
+        let eligible = (0..loads.len())
+            .filter(|&e| self.overload(e, prompt, loads).is_none())
+            .fold(0u64, |mask, e| mask | 1u64 << e);
+        if eligible == 0 {
+            return (self.least_loaded(loads, |_| true, blocks), 0);
+        }
+        let accepted = |e: usize| eligible >> e & 1 == 1;
+        let fewest = (0..loads.len())
+            .filter(|&e| accepted(e))
+            .map(|e| loads[e].rows())
+            .min()
+            .expect("at least one accepted engine");
+        let e = self.least_loaded(loads, |e| accepted(e) && loads[e].rows() == fewest, blocks);
+        (e, eligible)
     }
 
     /// Lowest load among the engines `eligible` accepts; ties go to the
@@ -1103,5 +1183,288 @@ mod tests {
         let took = start.elapsed();
         assert_eq!(k.keys.len(), 690_000 / 256);
         assert!(took < Duration::from_millis(500), "{took:?}");
+    }
+
+    fn rows_cfg() -> AffinityConfig {
+        AffinityConfig {
+            rows: true,
+            ..cfg()
+        }
+    }
+
+    /// As [`loads`], with `requests` in flight on each engine.
+    fn loads_rq(tokens: &[u64], requests: &[u64]) -> Vec<EngineLoad> {
+        let mut l = loads(tokens);
+        for (x, &r) in l.iter_mut().zip(requests) {
+            x.requests = r;
+        }
+        l
+    }
+
+    /// The load rule for a session with no partial match, written out
+    /// independently of the router: the lowest load among the engines
+    /// `eligible` accepts, ties to fewer requests, then the first engine from
+    /// a start that moves by one per new session.
+    fn reference_load_rule(
+        l: &[EngineLoad],
+        rotate: usize,
+        eligible: impl Fn(usize) -> bool,
+    ) -> usize {
+        let n = l.len();
+        let mut best: Option<usize> = None;
+        for i in 0..n {
+            let e = (rotate + i) % n;
+            if !eligible(e) {
+                continue;
+            }
+            best = Some(match best {
+                None => e,
+                Some(b) => {
+                    let (le, lb) = (l[e].load(), l[b].load());
+                    let better = if (le - lb).abs() > 1e-9 {
+                        le < lb
+                    } else {
+                        l[e].requests < l[b].requests
+                    };
+                    if better { e } else { b }
+                }
+            });
+        }
+        best.expect("an eligible engine")
+    }
+
+    #[test]
+    fn rows_flag_places_new_sessions_on_the_fewest_rows() {
+        // Engine 1 has the lowest load (fewest tokens) but the most rows;
+        // engine 3 has the fewest rows. No guard fires.
+        let l = loads_rq(&[300_000, 100_000, 200_000, 400_000], &[120, 130, 125, 110]);
+        let mut off = AffinityRouter::new(cfg());
+        let c = off.route(&off.keys(&session(1, 64), &[]), &l, 0);
+        assert_eq!(
+            (c.engine, c.decision, c.rows_eligible),
+            (1, Decision::New, None)
+        );
+        assert_eq!(
+            (off.counters.new_by_rows, off.counters.rows_fallback),
+            (0, 0)
+        );
+        let mut on = AffinityRouter::new(rows_cfg());
+        let c = on.route(&on.keys(&session(1, 64), &[]), &l, 0);
+        assert_eq!(
+            (c.engine, c.decision, c.rows_eligible),
+            (3, Decision::New, Some(0b1111))
+        );
+        assert_eq!(
+            (
+                on.counters.new,
+                on.counters.new_by_rows,
+                on.counters.rows_fallback
+            ),
+            (1, 1, 0)
+        );
+        // Prompts without a full block follow the same rule.
+        let c = on.route(&on.keys(&session(2, 10), &[]), &l, 0);
+        assert_eq!((c.engine, c.decision), (3, Decision::NoKey));
+        assert_eq!(on.counters.new_by_rows, 2);
+    }
+
+    #[test]
+    fn rows_ties_follow_the_load_order() {
+        // Engines 0 and 2 tie on the fewest rows: the lower load (engine 2)
+        // wins, although engine 3 has the lowest load overall.
+        let l = loads_rq(&[300_000, 100_000, 200_000, 0], &[110, 130, 110, 120]);
+        let mut r = AffinityRouter::new(rows_cfg());
+        let c = r.route(&r.keys(&session(1, 64), &[]), &l, 0);
+        assert_eq!(c.engine, 2);
+        // Equal rows and equal loads: the rotating start spreads them.
+        let mut r = AffinityRouter::new(rows_cfg());
+        let l = loads_rq(&[0, 0, 0], &[5, 5, 5]);
+        let picks: Vec<usize> = (0..6)
+            .map(|s| r.route(&r.keys(&session(10 + s, 64), &[]), &l, 0).engine)
+            .collect();
+        assert_eq!(picks, vec![0, 1, 2, 0, 1, 2]);
+        // Equal rows: a partial match (a shared prefix the engine was sent)
+        // breaks a load tie as in the load rule.
+        let mut r = AffinityRouter::new(rows_cfg());
+        let l = loads_rq(&[0, 0], &[5, 5]);
+        let system: Vec<u32> = (0..48).map(|i| 7 + i).collect();
+        let with = |s: u32| {
+            let mut v = system.clone();
+            v.extend(session(s, 40));
+            v
+        };
+        let first = r.route(&r.keys(&with(1), &[]), &l, 0).engine;
+        let second = r.route(&r.keys(&with(2), &[]), &l, 0);
+        let third = r.route(&r.keys(&with(3), &[]), &l, 0);
+        assert_eq!((second.engine, second.decision), (first, Decision::Sticky));
+        assert_eq!((third.engine, third.decision), (first, Decision::New));
+        assert_eq!(third.matched_tokens, 48);
+    }
+
+    #[test]
+    fn rows_skip_engines_the_guards_refuse() {
+        // The fewest-rows engine is over the KV guard (96%, room elsewhere):
+        // the fewest rows among the others takes the session.
+        let mut l = loads_rq(&[0, 0, 0], &[100, 120, 110]);
+        l[0].kv_usage = Some(0.96);
+        l[1].kv_usage = Some(0.50);
+        l[2].kv_usage = Some(0.50);
+        let mut r = AffinityRouter::new(rows_cfg());
+        let c = r.route(&r.keys(&session(1, 64), &[]), &l, 0);
+        assert_eq!((c.engine, c.rows_eligible), (2, Some(0b110)));
+        // Every engine refused (engine 0 over the KV guard, engine 1 over
+        // the imbalance guard): the load rule over all engines decides.
+        let mut l = loads_rq(&[0, 0], &[1, 1000]);
+        l[0].kv_usage = Some(0.97);
+        l[1].kv_usage = Some(0.10);
+        let c = r.route(&r.keys(&session(2, 64), &[]), &l, 1);
+        assert_eq!(
+            (c.engine, c.decision, c.rows_eligible),
+            (0, Decision::New, Some(0))
+        );
+        let mut off = AffinityRouter::new(cfg());
+        assert_eq!(off.route(&off.keys(&session(2, 64), &[]), &l, 1).engine, 0);
+        assert_eq!((r.counters.new_by_rows, r.counters.rows_fallback), (1, 1));
+    }
+
+    #[test]
+    fn rows_never_move_a_continuation() {
+        let mut off = AffinityRouter::new(cfg());
+        let mut on = AffinityRouter::new(rows_cfg());
+        let l = loads_rq(&[0, 0, 0, 0], &[10, 10, 10, 10]);
+        let mut homes = Vec::new();
+        for s in 0..4u32 {
+            let a = off.route(&off.keys(&session(s, 64), &[]), &l, 0);
+            let b = on.route(&on.keys(&session(s, 64), &[]), &l, 0);
+            assert_eq!(a.engine, b.engine);
+            homes.push(a.engine);
+        }
+        // Rows now favour engine 3 by far (no guard fires); every later turn
+        // gets the same choice with the flag on and off: its home engine.
+        let l = loads_rq(&[0, 0, 0, 0], &[60, 50, 40, 1]);
+        for turn in 1..4u32 {
+            for s in 0..4u32 {
+                let k = session(s, 64 + 40 * turn as usize);
+                let a = off.route(&off.keys(&k, &[]), &l, turn);
+                let b = on.route(&on.keys(&k, &[]), &l, turn);
+                assert_eq!(a, b);
+                assert_eq!(
+                    (b.engine, b.decision),
+                    (homes[s as usize], Decision::Sticky)
+                );
+            }
+        }
+        assert_eq!(on.counters.new_by_rows, 4);
+        assert_eq!(on.counters.sticky, off.counters.sticky);
+    }
+
+    #[test]
+    fn random_streams_follow_each_rule_exactly() {
+        // The same random stream of new sessions and later turns through a
+        // router with the flag off and one with it on (loads where no guard
+        // fires): every new session lands where its rule, written out above,
+        // puts it; every later turn stays on its session's engine.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: u64| -> u64 {
+            seed = mix64(seed);
+            seed % n
+        };
+        let mut off = AffinityRouter::new(cfg());
+        let mut on = AffinityRouter::new(rows_cfg());
+        let mut home_off = std::collections::HashMap::new();
+        let mut home_on = std::collections::HashMap::new();
+        let (mut new_sessions, mut differ, mut sessions) = (0usize, 0u32, 0u32);
+        for step in 0..3000u32 {
+            // Loads 1.10-1.54 (KV 0.40-0.60, slots 90-120 of 128): neither
+            // guard can fire, so every engine is eligible.
+            let l: Vec<EngineLoad> = (0..4)
+                .map(|_| EngineLoad {
+                    tokens: next(200_000),
+                    requests: 90 + next(31),
+                    kv_usage: Some(0.4 + next(200) as f64 / 1000.0),
+                    capacity_tokens: Some(1_000_000),
+                    max_num_seqs: 128,
+                })
+                .collect();
+            let now = step / 10;
+            if sessions == 0 || next(2) == 0 {
+                let s = sessions;
+                sessions += 1;
+                let k = session(s, 64 + next(200) as usize);
+                let a = off.route(&off.keys(&k, &[]), &l, now);
+                let b = on.route(&on.keys(&k, &[]), &l, now);
+                let fewest = l.iter().map(EngineLoad::rows).min().unwrap();
+                let want_off = reference_load_rule(&l, new_sessions, |_| true);
+                let want_on = reference_load_rule(&l, new_sessions, |e| l[e].rows() == fewest);
+                new_sessions += 1;
+                assert_eq!(
+                    (a.engine, a.decision, a.rows_eligible),
+                    (want_off, Decision::New, None)
+                );
+                assert_eq!(
+                    (b.engine, b.decision, b.rows_eligible),
+                    (want_on, Decision::New, Some(0b1111))
+                );
+                differ += u32::from(a.engine != b.engine);
+                home_off.insert(s, a.engine);
+                home_on.insert(s, b.engine);
+            } else {
+                let s = next(u64::from(sessions)) as u32;
+                let k = session(s, 300 + next(200) as usize);
+                let a = off.route(&off.keys(&k, &[]), &l, now);
+                let b = on.route(&on.keys(&k, &[]), &l, now);
+                assert_eq!(
+                    (a.engine, a.decision, a.rows_eligible),
+                    (home_off[&s], Decision::Sticky, None)
+                );
+                assert_eq!(
+                    (b.engine, b.decision, b.rows_eligible),
+                    (home_on[&s], Decision::Sticky, None)
+                );
+            }
+        }
+        assert_eq!(on.counters.new_by_rows as usize, new_sessions);
+        assert!(
+            differ as usize > new_sessions / 4,
+            "{differ} of {new_sessions}"
+        );
+    }
+
+    #[test]
+    fn rows_flag_from_the_environment() {
+        for (v, want) in [
+            ("1", true),
+            ("on", true),
+            (" True ", true),
+            ("yes", true),
+            ("0", false),
+            ("off", false),
+            ("bogus", false),
+            ("", false),
+        ] {
+            let c = AffinityConfig::from_lookup(|name: &str| match name {
+                "VLLM_DP_SESSION_AFFINITY" => Some("1".to_string()),
+                "VLLM_DP_SESSION_AFFINITY_ROWS" => Some(v.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(c.rows, want, "{v:?}");
+            assert_eq!(
+                c,
+                AffinityConfig {
+                    rows: want,
+                    ..AffinityConfig::default()
+                }
+            );
+        }
+        // Unset: off. The flag alone does not turn the router on.
+        let c = AffinityConfig::from_lookup(|name: &str| {
+            (name == "VLLM_DP_SESSION_AFFINITY").then(|| "1".to_string())
+        });
+        assert!(!c.unwrap().rows);
+        let c = AffinityConfig::from_lookup(|name: &str| {
+            (name == "VLLM_DP_SESSION_AFFINITY_ROWS").then(|| "1".to_string())
+        });
+        assert_eq!(c, None);
     }
 }

@@ -8,6 +8,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -18,6 +19,9 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
     AutoRegressiveSpeculator,
 )
 from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
+
+
+logger = init_logger(__name__)
 
 
 class TargetDependentARSpeculator(AutoRegressiveSpeculator):
@@ -54,6 +58,21 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
+        # Draft row cut: a drafter model may only fill its caches in the prefill
+        # pass (draft0_kv_fill) and take draft token 0 from the first pass of
+        # the decode loop, over the sampled rows only. It needs a fixed number
+        # of draft steps (>= 2) and no shared Top-K between draft steps.
+        self.draft0_rowcut = (
+            bool(getattr(self.model, "draft0_rowcut", False))
+            and self.num_speculative_steps >= 2
+            and self.pcp_manager is None
+            and not self.enable_adaptive_verification
+            and not self.speculative_config.uses_dynamic_speculative_decoding()
+            and not getattr(self, "share_mtp_topk_indices", False)
+        )
+        if self.draft0_rowcut:
+            self.first_decode_step = 0
+            logger.info("Draft row cut on: draft token 0 from the decode loop")
         if not self.supports_mm_inputs:
             return
 
@@ -93,6 +112,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.max_num_reqs,
             BLOCK_SIZE=1024,
             ADVANCE_DRAFT_POSITIONS=self.advance_draft_positions,
+            ROWCUT=self.first_decode_step == 0,
         )
 
     def supports_batch_sharded_draft_logits(self) -> bool:
@@ -246,7 +266,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
         self.on_prefill_end(num_reqs)
 
-        if num_speculative_tokens <= 1:
+        # With the draft row cut, draft token 0 comes from the decode loop, so
+        # a single draft token still runs it (one pass, step 0).
+        if num_speculative_tokens <= self.first_decode_step:
             if num_speculative_tokens == 0:
                 self.draft_tokens[:num_reqs].fill_(-1)
             return self.draft_tokens[:num_reqs]
@@ -347,6 +369,17 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         skip_sample: bool = False,
     ) -> None:
+        if self.first_decode_step == 0:
+            self._prefill_rowcut(
+                num_reqs,
+                num_tokens,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+                mm_inputs,
+            )
+            return
         last_token_indices = self.last_token_indices[:num_reqs]
         positions = self.input_buffers.positions[last_token_indices]
         # The output hidden state at position P (= positions) and the token id
@@ -387,6 +420,56 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.hidden_states[:num_reqs] = hidden_states[last_token_indices]
         self.input_buffers.positions[:num_reqs] = positions
         self.sample_src_positions[:num_reqs] = sample_src_positions
+
+    def _prefill_rowcut(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None,
+    ) -> None:
+        """Fill the drafter's caches for every row (eagerly), then stage each
+        request's sampled row as the input of the decode loop's first pass:
+        the token the target sampled, the target's hidden state and the
+        position of the last accepted row (that row's inputs in the full pass)."""
+        last_token_indices = self.last_token_indices[:num_reqs]
+        if cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+            cudagraph_runtime_mode = CUDAGraphMode.NONE
+        with set_forward_context(
+            attn_metadata,
+            self.vllm_config,
+            num_tokens=num_tokens,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
+            num_tokens_across_dp=num_tokens_across_dp,
+            slot_mapping=slot_mappings,
+            batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
+        ):
+            inputs_embeds = None
+            if self.supports_mm_inputs:
+                assert self.inputs_embeds is not None
+                mm_embeds, is_mm_embed = mm_inputs or (None, None)
+                n = is_mm_embed.shape[0] if is_mm_embed is not None else num_tokens
+                self.inputs_embeds[:n] = self.model.embed_input_ids(
+                    self.input_buffers.input_ids[:n],
+                    multimodal_embeddings=mm_embeds,
+                    is_multimodal=is_mm_embed,
+                )
+                inputs_embeds = self.inputs_embeds[:num_tokens]
+            self.model.draft0_kv_fill(
+                self.input_buffers.input_ids[:num_tokens],
+                self.hidden_states[:num_tokens],
+                inputs_embeds,
+            )
+        positions = self.input_buffers.positions[last_token_indices]
+        self.input_buffers.input_ids[:num_reqs] = self.input_buffers.input_ids[
+            last_token_indices
+        ]
+        self.hidden_states[:num_reqs] = self.hidden_states[last_token_indices]
+        self.input_buffers.positions[:num_reqs] = positions
+        self.sample_src_positions[:num_reqs] = positions + 1
 
     def _decode(
         self,
@@ -576,6 +659,7 @@ def _prepare_decode_inputs_kernel(
     max_num_reqs,
     BLOCK_SIZE: tl.constexpr,
     ADVANCE_DRAFT_POSITIONS: tl.constexpr,
+    ROWCUT: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
     num_reqs = tl.num_programs(0) - 1
@@ -592,6 +676,14 @@ def _prepare_decode_inputs_kernel(
             block = i + tl.arange(0, BLOCK_SIZE)
             mask = block < max_num_reqs
             tl.store(seq_lens_ptr + block, 0, mask=mask)
+        return
+
+    if ROWCUT:
+        # The first pass is the sampled row itself: its token, position and
+        # sample key were staged by the prefill pass; only its length is set.
+        target_seq_len = tl.load(target_seq_lens_ptr + req_idx)
+        num_rejected = tl.load(num_rejected_ptr + req_idx)
+        tl.store(seq_lens_ptr + req_idx, target_seq_len - num_rejected)
         return
 
     # draft token -> input id.

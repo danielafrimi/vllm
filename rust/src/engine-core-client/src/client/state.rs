@@ -215,14 +215,18 @@ impl SessionAffinity {
             );
             return None;
         }
+        let rows = config.rows;
         let decision_log = config.decision_log.as_deref().and_then(|path| {
             let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
             match file {
                 Ok(mut file) => {
                     let header = "time,request_id,engine,decision,prompt_tokens,matched_tokens,\
                                   best_matched_tokens,loads";
+                    // The row rule adds two columns: which rule placed the
+                    // request and each engine's decode-rows score.
+                    let rows_header = if rows { ",rule,rows" } else { "" };
                     if file.metadata().is_ok_and(|m| m.len() == 0) {
-                        let _ = writeln!(file, "{header}");
+                        let _ = writeln!(file, "{header}{rows_header}");
                     }
                     Some(file)
                 }
@@ -237,6 +241,12 @@ impl SessionAffinity {
             config = ?config,
             "DP session affinity on"
         );
+        if rows {
+            info!(
+                "DP session affinity rows on: new sessions go to the engine with the fewest \
+                 decode rows (requests in flight) among the engines the overload guards accept"
+            );
+        }
         let now = Instant::now();
         Some(Self {
             router: AffinityRouter::new(config),
@@ -264,18 +274,41 @@ impl SessionAffinity {
         loads: &[EngineLoad],
     ) {
         let engine_index = |pos: usize| self.engines[pos].engine_index().unwrap_or(pos as u32);
+        let rows_on = self.router.config.rows;
         if let Some(file) = self.decision_log.as_mut() {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-            let loads = (loads.iter().enumerate())
+            let loads_text = (loads.iter().enumerate())
                 .map(|(pos, l)| {
                     let kv = l.kv_usage.map_or_else(|| "na".to_string(), |u| format!("{u:.4}"));
                     format!("{}:{}/{}/{kv}", engine_index(pos), l.tokens, l.requests)
                 })
                 .collect::<Vec<_>>()
                 .join(";");
+            // Row rule on: the rule that placed the request (rows, or
+            // rows_fallback when no engine passed the guards; "-" for every
+            // other decision) and each engine's decode-rows score, "x" marking
+            // an engine the guards refused for this new session.
+            let rows_text = if rows_on {
+                let rule = match choice.rows_eligible {
+                    Some(0) => "rows_fallback",
+                    Some(_) => "rows",
+                    None => "-",
+                };
+                let scores = (loads.iter().enumerate())
+                    .map(|(pos, l)| {
+                        let refused = choice.rows_eligible.is_some_and(|m| m >> pos & 1 == 0);
+                        let mark = if refused { "x" } else { "" };
+                        format!("{}:{}{mark}", engine_index(pos), l.rows())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(";");
+                format!(",{rule},{scores}")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 file,
-                "{now:.6},{request_id},{},{},{},{},{},{loads}",
+                "{now:.6},{request_id},{},{},{},{},{},{loads_text}{rows_text}",
                 engine_index(choice.engine),
                 choice.decision.as_str(),
                 keys.prompt_tokens,
@@ -318,6 +351,18 @@ impl SessionAffinity {
                 engines = %per_engine,
                 "DP session affinity"
             );
+            if rows_on {
+                let rows = (loads.iter().enumerate())
+                    .map(|(pos, l)| format!("{}: {}", engine_index(pos), l.rows()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                info!(
+                    new_by_rows = c.new_by_rows,
+                    rows_fallback = c.rows_fallback,
+                    rows = %rows,
+                    "DP session affinity rows"
+                );
+            }
         }
     }
 }
@@ -1787,6 +1832,77 @@ mod affinity_tests {
         assert!(registry.apply_scheduler_stats(1, &stats(0.2)));
         let engine = route(&mut registry, "n1", None, keys(9, 64));
         assert_eq!(engine.engine_index(), Some(1));
+    }
+
+    #[test]
+    fn affinity_rows_places_new_sessions_on_the_fewest_requests() {
+        let stats = |kv_cache_usage, num_running_reqs| SchedulerStats {
+            kv_cache_usage,
+            num_running_reqs,
+            ..SchedulerStats::default()
+        };
+        // Engine 0: low KV, 40 requests running; engine 1: higher KV, 10.
+        for (rows, want) in [(false, 0), (true, 1)] {
+            let config = AffinityConfig {
+                block_tokens: 16,
+                stats_interval: Duration::ZERO,
+                rows,
+                ..AffinityConfig::default()
+            };
+            let mut registry = RequestRegistry::with_affinity(&engines(&[0, 1]), Some(config));
+            assert!(registry.apply_scheduler_stats(0, &stats(0.2, 40)));
+            assert!(registry.apply_scheduler_stats(1, &stats(0.6, 10)));
+            let engine = route(&mut registry, "n1", None, keys(9, 64));
+            assert_eq!(engine.engine_index(), Some(want), "rows {rows}");
+            let counters = registry.affinity.as_ref().unwrap().router.counters;
+            assert_eq!(counters.new_by_rows, u64::from(rows));
+        }
+    }
+
+    #[test]
+    fn affinity_rows_decision_log_names_the_rows_score() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for rows in [false, true] {
+            let path = std::env::temp_dir().join(format!(
+                "dpaff-rows-{rows}-{}-{unique}.csv",
+                std::process::id()
+            ));
+            let config = AffinityConfig {
+                block_tokens: 16,
+                stats_interval: Duration::ZERO,
+                decision_log: Some(path.to_string_lossy().into_owned()),
+                rows,
+                ..AffinityConfig::default()
+            };
+            let mut registry = RequestRegistry::with_affinity(&engines(&[0, 1]), Some(config));
+            let first = route(&mut registry, "n1", None, keys(1, 64));
+            let second = route(&mut registry, "n2", None, keys(2, 64));
+            let turn = route(&mut registry, "t1", None, keys(1, 96));
+            assert_ne!(first, second);
+            assert_eq!(turn, first);
+            drop(registry);
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split(',').collect()).collect();
+            assert_eq!(lines.len(), 4, "{text}");
+            let width = if rows { 10 } else { 8 };
+            assert!(lines.iter().all(|f| f.len() == width), "{text}");
+            assert_eq!(lines[0][7], "loads");
+            if !rows {
+                continue;
+            }
+            assert_eq!(&lines[0][8..], ["rule", "rows"]);
+            let kinds: Vec<(&str, &str)> = lines[1..].iter().map(|f| (f[3], f[8])).collect();
+            assert_eq!(kinds, [("new", "rows"), ("new", "rows"), ("sticky", "-")]);
+            // The second session went to the engine with the fewest rows:
+            // the first session's engine had one request in flight.
+            let first_index = first.engine_index().unwrap();
+            let second_index = second.engine_index().unwrap();
+            let want = if first_index == 0 { "0:1;1:0" } else { "0:0;1:1" };
+            assert_eq!(lines[2][9], want, "{text}");
+            assert_eq!(lines[2][2], second_index.to_string());
+        }
     }
 
     #[test]

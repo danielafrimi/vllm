@@ -114,6 +114,16 @@ FLAGS: dict[str, Callable[[], Any]] = {
     # moe/runner.py). Same bytes as the latent fc1's own quant. Default off.
     "VLLM_NM4_FC1Q8_DP": lambda: os.getenv("VLLM_NM4_FC1Q8_DP", "0").lower()
     in ("1", "true"),
+    # Nemotron Shortcut MTP draft row cut (draft0.py): the first draft pass over a
+    # step's rows only fills the drafter's KV and indexer-key caches (embedding,
+    # norms, eh_proj, input projections, cache writes: no query side, no MoE, no
+    # collective), and draft token 0 comes from a decode pass over each request's
+    # sampled row, run as the first pass of the draft decode graph. The sampled
+    # rows see the same ops on the same inputs (GEMM tactics chosen by row count
+    # may reorder accumulation); target outputs cannot change. Changes the traced
+    # graph and the captured decode graph: part of the compile key. Default off.
+    "VLLM_NM4_DRAFT0_ROWCUT": lambda: os.getenv("VLLM_NM4_DRAFT0_ROWCUT", "0").lower()
+    in ("1", "true"),
 }
 
 for _name, _getter in FLAGS.items():

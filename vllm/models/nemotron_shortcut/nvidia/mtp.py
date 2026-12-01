@@ -55,6 +55,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 
+from . import draft0
 from .model import (
     NemotronShortcutMoEAttentionLayer,
     ShortcutMoEAttentionLayer,
@@ -254,6 +255,12 @@ class NemotronShortcutMTP(
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        # Draft row cut (draft0.py), SDSA heads only; the speculator reads it.
+        self.draft0_rowcut = draft0.rowcut_enabled() and config.index_topk is not None
+        if self.draft0_rowcut:
+            # The cache fill's compiled entry, built here under the loader's
+            # config rather than at the first step.
+            draft0.cache_fill_prefix(self)
 
     @staticmethod
     def _find_quant_config(*args, **kwargs) -> QuantizationConfig | None:
@@ -294,6 +301,16 @@ class NemotronShortcutMTP(
         return self.model(
             input_ids, positions, hidden_states, inputs_embeds, spec_step_idx
         )
+
+    def draft0_kv_fill(
+        self,
+        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> None:
+        """The row cut's first draft pass: cache writes only (draft0.kv_fill,
+        through the compiled cache-fill prefix)."""
+        draft0.kv_fill(self, input_ids, hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
